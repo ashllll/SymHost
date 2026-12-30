@@ -7,6 +7,25 @@ const esc = (s) =>
     .replace(EMOJI_RE, '')
     .replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+const safeHref = (raw) => {
+  const s = String(raw ?? '').trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) return s;
+  return '';
+};
+
+const normDiskUnit = (raw) => {
+  const s = String(raw ?? '').trim();
+  if (!s || s === '—') return ['—', 'GB'];
+  const m = s.match(/^([\d.]+)\s*([KMGT])i?B?$/i);
+  if (!m) return [s, 'GB'];
+  const u = m[2].toUpperCase();
+  if (u === 'T') return [m[1], 'TB'];
+  if (u === 'M') return [m[1], 'MB'];
+  if (u === 'K') return [m[1], 'KB'];
+  return [m[1], 'GB'];
+};
+
 const Q = new URLSearchParams(location.search);
 const STILL = Q.has('still');
 
@@ -91,7 +110,17 @@ const setHTML = (el, html) => {
     fixCase(el);
   }
 };
-const fetchJSON = (url) => fetch(url, { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+const fetchJSON = (url) =>
+  fetch(url, { cache: 'no-store' })
+    .then(async (r) => {
+      if (r.status === 401 || r.status === 403) {
+        state.authRequired = true;
+        return null;
+      }
+      if (!r.ok) return null;
+      return r.json();
+    })
+    .catch(() => null);
 
 function showToast(msg) {
   const el = $('#toast');
@@ -157,6 +186,7 @@ const STATE_INFO = {
 };
 
 let state = {
+  authRequired: false,
   town: null,
   live: null,
   tickets: null,
@@ -196,12 +226,13 @@ function rebuildMaps() {
 const fleetOf = (id) => (state.live?.fleet || state.town?.fleet || {})[id];
 const hwOf = (id) => (state.live?.hw || {})[id];
 const machState = (id) => (state.town?.machines || {})[id] || {};
-const isMacNode = (id) => (NODE_META[id]?.kind || 'mac') === 'mac';
+const isMacNode = (id) => ['mac', 'windows', 'linux'].includes(NODE_META[id]?.kind || 'mac');
+const isAppleMac = (id) => (NODE_META[id]?.kind || 'mac') === 'mac';
 const isGpuNode = (id) => (NODE_META[id]?.kind || '') === 'gpu';
 const isStandby = (id) => {
   const ms = machState(id);
   if (ms.standby) return true;
-  if (!NODE_META[id]?.local && isGpuNode(id) && !hwOf(id) && !fleetOf(id)?.online) return true;
+  if (!NODE_META[id]?.local && !hwOf(id) && !fleetOf(id)?.online && !ms.online) return true;
   return false;
 };
 const isOnline = (id) => {
@@ -292,6 +323,13 @@ function isDiskIssueResolved(key) {
 
 function collectActionItems() {
   const items = [];
+  if (state.authRequired) {
+    items.push({
+      title: '需要局域网访问令牌',
+      desc: '当前总控台已启用令牌门禁，请在地址栏附加 ?token=<令牌> 完成授权',
+      act: '',
+    });
+  }
   const iss = state.town?.health?.issues || {};
   const hub = state.hub;
   const appr = (hub?.jobs || []).filter((j) => j.status === 'awaiting_approval');
@@ -358,12 +396,15 @@ function nasHeroChassisHTML(id, slots) {
   const hx = hwOf(id);
   const disks = (hx?.disks || []).slice().sort((a, b) => (a.ssd ? 1 : 0) - (b.ssd ? 1 : 0) || a.dev.localeCompare(b.dev));
   const vols = (hx?.vols || []).filter((v) => v.mount !== '/');
+  const avgPct = vols.length
+    ? Math.round(vols.reduce((acc, vv) => acc + (vv.total > 0 ? (vv.used / vv.total) * 100 : 0), 0) / vols.length)
+    : 0;
   const items = (disks.length ? disks : Array.from({ length: slots }, (_, i) => ({ dev: `bay${i}`, size: 0 }))).slice(0, slots);
   return `<div class="nas-hero-chassis">
     ${items
       .map((d, idx) => {
         const v = vols.find((vv) => (vv.disks || []).includes(d.dev));
-        const pct = v ? Math.round((v.used / v.total) * 100) : 25;
+        const pct = v ? Math.round((v.used / v.total) * 100) : avgPct;
         const io = (d.read || 0) + (d.write || 0);
         const pinCls = io > 2e5 ? 'is-busy' : io > 0 ? 'is-on' : '';
         return `<div class="nas-hero-bay" title="${esc(d.dev)} · ${esc(d.model || '')} · 已用 ${pct}%">
@@ -418,7 +459,7 @@ function renderOverview() {
           foot = `内存 ${mem} GB · ${ms.on || 0} 在岗`;
         } else if (isGpuNode(id)) {
           const g = hwOf(id)?.gpu || {};
-          const u = Math.round(g.util || Number(statVal(id, 'GPU 利用率')?.value ?? 0));
+          const u = Math.round(g.util ?? Number(statVal(id, 'GPU')?.value ?? statVal(id, 'GPU 利用率')?.value ?? 0));
           metric = String(u);
           unit = '% GPU';
           pct = Math.max(6, u);
@@ -432,8 +473,8 @@ function renderOverview() {
           foot = `${vols.length} 个存储卷在线`;
         }
       }
-      return `<div class="mach-card ${sb ? 'is-standby' : ''}" data-act="infra:${id}">
-        <div class="mach-stage">${m.nas ? nasMiniChassisHTML(id, m.nas) : `<img src="${m.img}" alt="${esc(m.name)}">`}</div>
+      return `<div class="mach-card ${sb ? 'is-standby' : ''}" data-act="infra:${esc(id)}">
+        <div class="mach-stage">${m.nas ? nasMiniChassisHTML(id, m.nas) : `<img src="${esc(m.img)}" alt="${esc(m.name)}">`}</div>
         <div class="mach-name">${esc(m.name)}</div>
         <div class="mach-role">${esc(m.shortRole)}</div>
         <div class="mach-metric">${esc(metric)}<small>${esc(unit)}</small></div>
@@ -587,21 +628,7 @@ function renderOverview() {
   const palette = ['#0071e3', '#32ade6', '#5856d6', '#e8590c', '#8e8e93', '#aeaeb2'];
   let colorIdx = 0;
   for (const id of NODE_ORDER) {
-    if (isMacNode(id)) {
-      for (const d of state.town?.disks?.[id] || []) {
-        const tot = parseSizeStr(d.size) || 5e11;
-        const cleanAvail = String(d.avail || '').replace(/Gi$/i, ' GB').replace(/Ti$/i, ' TB');
-        const volLabel = d.mount === '/' ? `${NODE_META[id]?.name || id} 系统盘` : `${d.mount.split('/').pop() || d.mount}`;
-        vols.push({
-          name: volLabel,
-          used: parseSizeStr(d.used) || (tot * (d.pct || 20)) / 100,
-          total: tot,
-          pct: d.pct || 0,
-          avail: cleanAvail,
-          color: (d.pct || 0) >= 88 ? '#e8590c' : palette[colorIdx++ % palette.length],
-        });
-      }
-    } else if (NODE_META[id]?.nas) {
+    if (NODE_META[id]?.nas) {
       for (const v of (hwOf(id)?.vols || []).filter((x) => x.mount !== '/')) {
         const pct = Math.round((v.used / v.total) * 100);
         const nm = v.mount.split('/').pop();
@@ -612,6 +639,28 @@ function renderOverview() {
           pct,
           avail: fmtBytes(v.avail),
           color: pct >= 88 ? '#e8590c' : palette[colorIdx++ % palette.length],
+        });
+      }
+    } else {
+      for (const d of state.town?.disks?.[id] || []) {
+        const tot = parseSizeStr(d.size) || 5e11;
+        const [avVal, avUnit] = normDiskUnit(d.avail);
+        const cleanAvail = avVal === '—' ? '—' : `${avVal} ${avUnit}`;
+        const mntRaw = String(d.mount || '/');
+        const volLabel =
+          mntRaw === '/' || mntRaw.toUpperCase() === 'C:'
+            ? `${NODE_META[id]?.name || id} 系统盘 (${mntRaw})`
+            : `${NODE_META[id]?.name || id} ${mntRaw.split('/').pop() || mntRaw}`;
+        const parsedUsed = parseSizeStr(d.used);
+        const pctVal = d.pct != null ? Number(d.pct) : 0;
+        const usedBytes = parsedUsed != null ? parsedUsed : (tot * pctVal) / 100;
+        vols.push({
+          name: volLabel,
+          used: usedBytes,
+          total: tot,
+          pct: pctVal,
+          avail: cleanAvail,
+          color: pctVal >= 88 ? '#e8590c' : palette[colorIdx++ % palette.length],
         });
       }
     }
@@ -655,17 +704,18 @@ function renderOverview() {
     </div>
     <div class="app-grid">
       ${projs
-        .map((p) =>
-          p.url
-            ? `<a class="app-tile" href="${esc(p.url)}" target="_blank" rel="noopener">
-                <div><b>${esc(p.name)}</b><span>${esc(p.status || '本地项目')} · ${esc(p.url.replace(/^https?:\/\//, ''))}</span></div>
+        .map((p) => {
+          const href = safeHref(p.url);
+          return href
+            ? `<a class="app-tile" href="${esc(href)}" target="_blank" rel="noopener">
+                <div><b>${esc(p.name)}</b><span>${esc(p.status || '本地项目')} · ${esc(href.replace(/^https?:\/\//i, ''))}</span></div>
                 <span class="app-arrow">›</span>
               </a>`
             : `<button class="app-tile" data-act="proj:${esc(p.id)}" type="button" style="text-align:left;cursor:pointer">
                 <div><b>${esc(p.name)}</b><span>${esc(p.status || '本地项目')}</span></div>
                 <span class="app-arrow">›</span>
-              </button>`
-        )
+              </button>`;
+        })
         .join('') || '<p class="view-sub">工作区暂无项目目录</p>'}
     </div>`
   );
@@ -809,7 +859,7 @@ function renderMatrix() {
           <span class="proj-goal">${esc(cleanGoal)}</span>
           <span class="proj-right">
             <span>${p.units_on ?? 0}/${(p.units || []).length} 在岗</span>
-            ${p.url ? `<a href="${esc(p.url)}" target="_blank" rel="noopener" data-stop="1">打开 ›</a>` : ''}
+            ${safeHref(p.url) ? `<a href="${esc(safeHref(p.url))}" target="_blank" rel="noopener" data-stop="1">打开 ›</a>` : ''}
           </span>
         </li>`;
       })
@@ -974,7 +1024,7 @@ function renderSchedule() {
       ${patrols
         .map(
           (p) => `<button class="unit-tile" data-act="unit:${esc(p.unit)}" type="button">
-          <span class="u-pip ${p.state === 'on' ? 'is-on' : 'is-on'}"></span>
+          <span class="u-pip ${p.state === 'on' ? 'is-on' : p.state === 'sick' ? 'is-err' : ''}"></span>
           <div>
             <b>${esc(p.job)}</b>
             <small>${esc(NODE_META[p.machine]?.name || p.machine)} · ${esc(p.schedule || '')}${p.today?.n != null ? ` · 今日约 ${p.today.n} 次` : ''}</small>
@@ -1131,18 +1181,20 @@ function machineGalleryStats(id) {
     const memPct = mem?.value ? Math.round((Number(mem.value) / memTot) * 100) : 0;
     const disks = state.town?.disks?.[id] || [];
     const primaryDisk = disks.find((v) => v.mount !== '/') || disks[0];
+    const [dVal, dUnit] = normDiskUnit(primaryDisk?.avail);
     const diskCell = primaryDisk
       ? {
           lbl: primaryDisk.mount === '/' ? '系统盘可用' : `${primaryDisk.mount.split('/').pop()} 可用`,
-          val: String(primaryDisk.avail || '—').replace(/Gi$/i, '').replace(/Ti$/i, ' TB'),
-          unit: String(primaryDisk.avail || '').endsWith('Ti') ? '' : 'GB',
+          val: dVal,
+          unit: dUnit,
           note: `已用 ${primaryDisk.pct ?? 0}%`,
           meter: primaryDisk.pct ?? 0,
         }
       : { lbl: '内置盘可用', val: statVal(id, '磁盘可用')?.value ?? '—', unit: 'GB', note: '系统与服务', meter: null };
+    const memLabel = isAppleMac(id) ? '统一内存' : '系统内存';
     return [
       { lbl: '处理器', val: cpu?.value ?? '—', unit: '%', note: cpu?.note || '实时负载', meter: cpuN },
-      { lbl: '统一内存', val: mem?.value ?? '—', unit: 'GB', note: `共 ${memTot} GB`, meter: memPct },
+      { lbl: memLabel, val: mem?.value ?? '—', unit: 'GB', note: `共 ${memTot} GB`, meter: memPct },
       { lbl: '图形核心', val: gpu?.value ?? '—', unit: '%', note: gpu?.note || '实时负载', meter: gpuN },
       diskCell,
       { lbl: '在岗服务', val: String(ms.on || 0), unit: `/ ${ms.count || 0}`, note: '守护与定时', meter: null },
@@ -1281,10 +1333,10 @@ function renderInfraCompare() {
   const heads = NODE_ORDER.map((id) => {
     const m = NODE_META[id];
     const sb = isStandby(id);
-    return `<div class="cmp-head ${sb ? 'is-off' : ''}" data-goinfra="${id}">
-      <div class="cmp-img">${m.nas ? nasMiniChassisHTML(id, m.nas) : `<img src="${m.img}" alt="${esc(m.name)}">`}</div>
+    return `<div class="cmp-head ${sb ? 'is-off' : ''}" data-goinfra="${esc(id)}">
+      <div class="cmp-img">${m.nas ? nasMiniChassisHTML(id, m.nas) : `<img src="${esc(m.img)}" alt="${esc(m.name)}">`}</div>
       <div class="cmp-name">${esc(m.name)}</div>
-      <div class="cmp-sub">${esc(sb ? '按需待命' : '在线运行')}</div>
+      <div class="cmp-sub">${esc(sb ? '休眠待命' : '在线运行')}</div>
     </div>`;
   }).join('');
 
@@ -1310,7 +1362,7 @@ function renderInfraCompare() {
       })}
       ${row('统一内存 / 显存占用', (id) => {
         if (isStandby(id)) return ['—', '', true];
-        if (isMacNode(id)) return [statVal(id, '内存')?.value ?? '—', 'GB 统一'];
+        if (isMacNode(id)) return [statVal(id, '内存')?.value ?? '—', isAppleMac(id) ? 'GB 统一' : 'GB 内存'];
         if (isGpuNode(id)) {
           const g = hwOf(id)?.gpu;
           return [g?.mem_used ? (g.mem_used / 2 ** 30).toFixed(1) : '—', 'GB 显存'];
@@ -1444,7 +1496,7 @@ function buildProjectDrawer(p) {
   const unitObjs = (p.units || []).map((uid) => (typeof uid === 'string' ? state.unitMap[uid] : uid)).filter(Boolean);
   return `<h2>${esc(p.name)}</h2>
     <p class="d-desc">${esc(String(p.goal || '').replace('纯黑总控台', '苹果风总控台'))}</p>
-    ${p.url ? `<p style="margin-top:14px"><a class="btn btn-primary" href="${esc(p.url)}" target="_blank" rel="noopener">打开工作台 ›</a></p>` : ''}
+    ${safeHref(p.url) ? `<p style="margin-top:14px"><a class="btn btn-primary" href="${esc(safeHref(p.url))}" target="_blank" rel="noopener">打开工作台 ›</a></p>` : ''}
     <dl class="kv-list">
       ${kv('运行状态', esc(p.status))}
       ${kv('在岗服务', `${p.units_on ?? 0} / ${(p.units || []).length}`)}
@@ -1851,6 +1903,7 @@ async function loadAllData() {
     fetchJSON('/api/usage'),
   ]);
   if (town && !town.loading) {
+    state.authRequired = false;
     state.town = town;
     syncNodesFromBackend(town.nodes);
   }

@@ -164,6 +164,19 @@ class PricingEngine:
     def resolve(self, model: str, deployment: str = "cloud") -> ModelRate:
         raw = (model or "").strip()
         low = raw.lower()
+        is_local_oss = (deployment or "").strip().lower() == "local_oss"
+        if is_local_oss:
+            return ModelRate(
+                matched_key="(local_oss)",
+                vendor=infer_vendor(raw, deployment),
+                family=raw or "(local_oss)",
+                input_per_1m=Decimal("0"),
+                output_per_1m=Decimal("0"),
+                cache_write_per_1m=Decimal("0"),
+                cache_write_1h_per_1m=Decimal("0"),
+                cache_read_per_1m=Decimal("0"),
+                priced=True,
+            )
         if low in self.rates:
             return self.rates[low]
 
@@ -195,8 +208,9 @@ class PricingEngine:
         if best_key:
             return self.rates[best_key]
 
+        is_local_oss = (deployment or "").strip().lower() == "local_oss"
         return ModelRate(
-            matched_key="(unpriced)",
+            matched_key="(local_oss)" if is_local_oss else "(unpriced)",
             vendor=infer_vendor(raw, deployment),
             family=raw or "(unknown)",
             input_per_1m=Decimal("0"),
@@ -204,7 +218,7 @@ class PricingEngine:
             cache_write_per_1m=Decimal("0"),
             cache_write_1h_per_1m=Decimal("0"),
             cache_read_per_1m=Decimal("0"),
-            priced=False,
+            priced=is_local_oss,
         )
 
     def price_tokens(

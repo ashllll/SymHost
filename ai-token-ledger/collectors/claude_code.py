@@ -87,8 +87,11 @@ def collect_claude_code(
 
     for fp, mtime in jsonl_files:
         file_sid = fp.stem
-        if file_sid in skip:
-            skipped_session_ids.add(file_sid)
+        parent_sid = ""
+        if fp.parent.name == "subagents" and fp.parent.parent != root:
+            parent_sid = fp.parent.parent.name
+        if file_sid in skip or (parent_sid and parent_sid in skip):
+            skipped_session_ids.add(parent_sid or file_sid)
             continue
 
         try:
@@ -98,7 +101,11 @@ def collect_claude_code(
             continue
 
         files_scanned += 1
-        project_folder = fp.parent.name if fp.parent != root else ""
+        try:
+            rel_parts = fp.relative_to(root).parts
+            project_folder = rel_parts[0] if len(rel_parts) > 1 else ""
+        except ValueError:
+            project_folder = fp.parent.name if fp.parent != root else ""
 
         try:
             with fh:
@@ -112,7 +119,7 @@ def collect_claude_code(
                     if not isinstance(rec, dict):
                         continue
 
-                    sid = safe_str(rec.get("sessionId"), file_sid)
+                    sid = safe_str(rec.get("sessionId"), parent_sid or file_sid)
                     if sid in skip:
                         skipped_session_ids.add(sid)
                         continue

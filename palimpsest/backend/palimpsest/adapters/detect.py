@@ -17,7 +17,7 @@ def parser_for_source(source_name: str) -> Parser:
         return parse_antigravity_record
     if lowered.endswith("claude"):
         return parse_claude_record
-    if lowered.endswith("codex"):
+    if lowered.endswith(("codex", "codex_archived")):
         return parse_codex_record
     if lowered in {"metabot", "feishu"}:
         return parse_metabot_record

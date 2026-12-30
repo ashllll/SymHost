@@ -142,18 +142,82 @@ function parseCookies(cookieHeader) {
   return out;
 }
 
-function isDirectLanRequest(req) {
-  if (req.headers['cf-connecting-ip'] || req.headers['cf-ray'] || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) {
+function isPrivateOrLoopbackIp(ipRaw) {
+  const ip = String(ipRaw || '').replace(/^::ffff:/i, '').split('%')[0].trim().toLowerCase();
+  const ver = net.isIP(ip);
+  if (ver === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    if (parts[0] === 127 || parts[0] === 10) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
     return false;
   }
-  const ip = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
-  return (
-    ip === '127.0.0.1' ||
-    ip === '::1' ||
-    ip.startsWith('192.168.') ||
-    ip.startsWith('10.') ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)
-  );
+  if (ver === 6) {
+    if (ip === '::1') return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+    if (/^f[cd][0-9a-f]{0,2}:/i.test(ip)) return true;
+    return false;
+  }
+  return false;
+}
+
+function isAllowedLanHostHeader(hostHeader) {
+  const raw = String(hostHeader || '').split(',')[0].trim().toLowerCase();
+  if (!raw) return false;
+  let h = raw;
+  if (raw.startsWith('[')) {
+    const idx = raw.indexOf(']');
+    if (idx <= 1) return false;
+    h = raw.slice(1, idx);
+  } else if (raw.includes(':')) {
+    h = raw.slice(0, raw.lastIndexOf(':'));
+  }
+  if (h === 'localhost' || isPrivateOrLoopbackIp(h)) return true;
+  const localHn = String(os.hostname() || '').split('.')[0].trim().toLowerCase();
+  if (localHn && h === localHn) return true;
+  if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(h)) return true;
+  if (['.local', '.lan', '.internal', '.home', '.home.arpa', '.localdomain'].some((sfx) => h.endsWith(sfx))) return true;
+  const extra = String(process.env.AGY_ALLOWED_HOSTS || '').trim();
+  if (extra && extra.split(',').map((s) => s.trim().toLowerCase()).includes(h)) return true;
+  return false;
+}
+
+function isDirectLanRequest(req) {
+  if (
+    req.headers['cf-connecting-ip'] ||
+    req.headers['cf-ray'] ||
+    req.headers['x-forwarded-for'] ||
+    req.headers['x-forwarded-host'] ||
+    req.headers['x-real-ip'] ||
+    req.headers['forwarded'] ||
+    req.headers['x-forwarded-proto']
+  ) {
+    return false;
+  }
+  if (!isAllowedLanHostHeader(req.headers.host)) {
+    return false;
+  }
+  return isPrivateOrLoopbackIp(req.socket.remoteAddress);
+}
+
+function isAllowedSameOriginRequest(req) {
+  const secSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secSite === 'cross-site') return false;
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin) return true;
+  if (origin === 'null') return false;
+  try {
+    const oHost = new URL(origin).host.toLowerCase();
+    const sockIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/i, '');
+    const trustFwd = sockIp === '127.0.0.1' || sockIp === '::1';
+    const reqHost = String((trustFwd && req.headers['x-forwarded-host']) || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    return Boolean(reqHost) && oHost === reqHost;
+  } catch (_) {
+    return false;
+  }
 }
 
 function isAuthed(req) {
@@ -169,12 +233,44 @@ function isWanAuthedSession(req) {
 }
 
 function getClientIp(req) {
-  const fwd = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'];
-  if (fwd) return String(fwd).split(',')[0].trim();
-  return String(req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  const sockIp = String(req.socket.remoteAddress || 'unknown').replace(/^::ffff:/i, '');
+  if (sockIp === '127.0.0.1' || sockIp === '::1') {
+    if (process.env.AGY_TRUST_CF === '1' && req.headers['cf-connecting-ip']) {
+      return String(req.headers['cf-connecting-ip']).split(',')[0].trim() || sockIp;
+    }
+    const xff = req.headers['x-forwarded-for'];
+    if (xff) {
+      const hops = String(xff).split(',').map((s) => s.trim()).filter(Boolean);
+      if (hops.length) return hops[hops.length - 1];
+    }
+    if (req.headers['x-real-ip']) {
+      const xr = String(req.headers['x-real-ip']).trim();
+      if (xr) return xr;
+    }
+  }
+  return sockIp;
 }
 
 const loginAttempts = new Map();
+function pruneLoginAttempts(now) {
+  if (loginAttempts.size < 4096) return;
+  for (const [k, v] of loginAttempts.entries()) {
+    if ((now - v.firstAt > 10 * 60 * 1000) && (!v.blockedUntil || now >= v.blockedUntil)) {
+      loginAttempts.delete(k);
+    }
+  }
+  if (loginAttempts.size >= 4096) {
+    let victimKey;
+    for (const [k, v] of loginAttempts.entries()) {
+      if (!v.blockedUntil || now >= v.blockedUntil) {
+        victimKey = k;
+        break;
+      }
+    }
+    if (victimKey === undefined) victimKey = loginAttempts.keys().next().value;
+    if (victimKey !== undefined) loginAttempts.delete(victimKey);
+  }
+}
 function checkRateLimit(ip) {
   const now = Date.now();
   const rec = loginAttempts.get(ip);
@@ -190,6 +286,7 @@ function checkRateLimit(ip) {
 }
 function recordLoginFailure(ip) {
   const now = Date.now();
+  pruneLoginAttempts(now);
   const rec = loginAttempts.get(ip) || { count: 0, firstAt: now, blockedUntil: 0 };
   if (now - rec.firstAt > 10 * 60 * 1000) { rec.count = 0; rec.firstAt = now; }
   rec.count += 1;
@@ -215,12 +312,57 @@ function readSmallBody(req, maxBytes = 65536) {
   });
 }
 
-function readStream(stream) {
+function readUpstreamBody(upRes, enc, maxBytes = 32 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+    const succeed = (buf) => {
+      if (settled) return;
+      settled = true;
+      resolve(buf);
+    };
+    let total = 0;
     const chunks = [];
-    stream.on('data', (c) => chunks.push(c));
-    stream.on('end', () => resolve(Buffer.concat(chunks)));
-    stream.on('error', reject);
+    const gunzip = enc === 'gzip' ? zlib.createGunzip() : null;
+    const target = gunzip || upRes;
+
+    upRes.on('aborted', () => {
+      if (gunzip) gunzip.destroy();
+      fail(new Error('Upstream response aborted'));
+    });
+    upRes.on('close', () => {
+      if (!upRes.complete) {
+        if (gunzip) gunzip.destroy();
+        fail(new Error('Upstream response closed prematurely'));
+      }
+    });
+    upRes.on('error', (err) => {
+      if (gunzip) gunzip.destroy();
+      fail(err);
+    });
+    if (gunzip) {
+      gunzip.on('error', (err) => {
+        upRes.destroy();
+        fail(err);
+      });
+      upRes.pipe(gunzip);
+    }
+
+    target.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        if (gunzip) gunzip.destroy();
+        upRes.destroy();
+        fail(new Error('Upstream stream exceeded maxBytes limit'));
+        return;
+      }
+      chunks.push(c);
+    });
+    target.on('end', () => succeed(Buffer.concat(chunks)));
   });
 }
 
@@ -269,6 +411,23 @@ function collectCandidateDaemonDirs() {
   if (process.env.USERPROFILE) {
     add(path.join(process.env.USERPROFILE, '.gemini', 'antigravity', 'daemon'), false);
   }
+  const addOrcaSessionsRoot = (orcaRoot, isWslMount = false) => {
+    if (!orcaRoot) return;
+    try {
+      if (!fs.existsSync(orcaRoot)) return;
+      for (const sess of fs.readdirSync(orcaRoot)) {
+        const dDir = path.join(orcaRoot, sess, 'daemon');
+        if (fs.existsSync(dDir)) add(dDir, isWslMount);
+      }
+    } catch (_) {}
+  };
+  if (process.env.APPDATA) {
+    addOrcaSessionsRoot(path.join(process.env.APPDATA, 'orca', 'agy-sessions'), false);
+  }
+  addOrcaSessionsRoot(path.join(HOME, 'AppData', 'Roaming', 'orca', 'agy-sessions'), false);
+  addOrcaSessionsRoot(path.join(HOME, 'Library', 'Application Support', 'orca', 'agy-sessions'), false);
+  addOrcaSessionsRoot(path.join(HOME, '.config', 'orca', 'agy-sessions'), false);
+
   if (process.platform === 'linux') {
     try {
       const winUsersRoot = '/mnt/c/Users';
@@ -278,6 +437,7 @@ function collectCandidateDaemonDirs() {
           if (skip.has(entry)) continue;
           const candidate = path.join(winUsersRoot, entry, '.gemini', 'antigravity', 'daemon');
           if (fs.existsSync(candidate)) add(candidate, true);
+          addOrcaSessionsRoot(path.join(winUsersRoot, entry, 'AppData', 'Roaming', 'orca', 'agy-sessions'), true);
         }
       }
     } catch (_) {}
@@ -343,6 +503,12 @@ async function findDesktopHub(forceRefresh = false) {
 
 function lsPostJson(hub, reqPath, bodyObj, extraHeaders = {}) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     const payload = Buffer.from(JSON.stringify(bodyObj), 'utf8');
     const r = http.request({
       host: hub.host || '127.0.0.1',
@@ -359,16 +525,21 @@ function lsPostJson(hub, reqPath, bodyObj, extraHeaders = {}) {
     }, (up) => {
       const chunks = [];
       up.on('data', (c) => chunks.push(c));
+      up.on('aborted', () => finish({ status: 502, data: null }));
+      up.on('error', () => finish({ status: 502, data: null }));
+      up.on('close', () => {
+        if (!up.complete) finish({ status: 502, data: null });
+      });
       up.on('end', () => {
         try {
-          resolve({ status: up.statusCode, data: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+          finish({ status: up.statusCode, data: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
         } catch (_) {
-          resolve({ status: up.statusCode, data: null });
+          finish({ status: up.statusCode, data: null });
         }
       });
     });
     r.on('timeout', () => r.destroy(new Error('timeout')));
-    r.on('error', () => resolve({ status: 502, data: null }));
+    r.on('error', () => finish({ status: 502, data: null }));
     r.end(payload);
   });
 }
@@ -438,7 +609,7 @@ function transformEntryHtml(html, sessionToken, hub, reqUrlObj) {
     ? `<html lang="zh-CN" data-agy-preset="${activeTheme}" class="dark"`
     : `<html lang="zh-CN" data-agy-preset="${activeTheme}"`;
   out = out.replace(/<html\s+lang="[^"]*"/i, htmlClassPatch);
-  out = out.replace(/"csrfToken":"[^"]*"/, `"csrfToken":${JSON.stringify(sessionToken)}`);
+  out = out.replace(/"csrfToken":"[^"]*"/, () => `"csrfToken":${JSON.stringify(sessionToken)}`);
 
   const bootSync = `<link rel="stylesheet" href="/__agy_mobile.css?v=10" />`
     + `<link id="agy-theme-css" rel="stylesheet" href="/themes/${activeTheme}.css?v=10" />`
@@ -556,28 +727,34 @@ async function serveCachedStaticFromLs(req, res, hub, realFile) {
   let entry = localStaticCache.get(key);
   if (!entry) {
     entry = await new Promise((resolve) => {
-      http.get({
+      const sReq = http.get({
         host: hub.host || '127.0.0.1',
         port: hub.httpPort,
         path: realFile,
+        timeout: 5000,
         headers: { 'Accept-Encoding': 'gzip' },
         agent: keepAliveAgent
       }, async (upRes) => {
-        if (upRes.statusCode !== 200) {
-          upRes.resume();
-          return resolve(null);
+        try {
+          if (upRes.statusCode !== 200) {
+            upRes.resume();
+            return resolve(null);
+          }
+          const ct = String(upRes.headers['content-type'] || 'application/octet-stream');
+          const enc = String(upRes.headers['content-encoding'] || '').toLowerCase();
+          const rawBuf = await readUpstreamBody(upRes, enc);
+          let finalBuf = rawBuf;
+          if (ct.includes('javascript') || ct.includes('text/css')) {
+            finalBuf = Buffer.from(rewriteExternalGoogleUrls(rawBuf.toString('utf8')), 'utf8');
+          }
+          const gzBuf = zlib.gzipSync(finalBuf, { level: 6 });
+          resolve({ ct, raw: finalBuf, gz: gzBuf });
+        } catch (_) {
+          resolve(null);
         }
-        const ct = String(upRes.headers['content-type'] || 'application/octet-stream');
-        const enc = String(upRes.headers['content-encoding'] || '').toLowerCase();
-        const stream = enc === 'gzip' ? upRes.pipe(zlib.createGunzip()) : upRes;
-        const rawBuf = await readStream(stream);
-        let finalBuf = rawBuf;
-        if (ct.includes('javascript') || ct.includes('text/css')) {
-          finalBuf = Buffer.from(rewriteExternalGoogleUrls(rawBuf.toString('utf8')), 'utf8');
-        }
-        const gzBuf = zlib.gzipSync(finalBuf, { level: 6 });
-        resolve({ ct, raw: finalBuf, gz: gzBuf });
-      }).on('error', () => resolve(null));
+      });
+      sReq.on('timeout', () => sReq.destroy(new Error('static timeout')));
+      sReq.on('error', () => resolve(null));
     });
     if (entry && localStaticCache.size < 32) {
       localStaticCache.set(key, entry);
@@ -601,6 +778,9 @@ async function serveCachedStaticFromLs(req, res, hub, realFile) {
 
 // ---------- Google Fonts & Static Assets Proxy + 10-Minute Circuit Breaker ----------
 const extAssetCache = new Map();
+let extAssetCacheBytes = 0;
+const MAX_EXT_CACHE_TOTAL_BYTES = 32 * 1024 * 1024;
+const MAX_EXT_CACHE_ITEM_BYTES = 2 * 1024 * 1024;
 const CIRCUIT_BREAKER_TTL_MS = 10 * 60 * 1000;
 let googleCircuitOpenUntil = 0;
 let autoProxyCache = { t: 0, url: null };
@@ -621,6 +801,8 @@ async function resolveActiveProxyUrl() {
   return null;
 }
 
+const MAX_EXT_ASSET_BYTES = 4 * 1024 * 1024;
+
 function fetchDirectHttps(targetHost, targetPath, ua, accept = '*/*', timeoutMs = 2200) {
   return new Promise((resolve, reject) => {
     const gReq = https.request({
@@ -635,8 +817,21 @@ function fetchDirectHttps(targetHost, targetPath, ua, accept = '*/*', timeoutMs 
         'Accept': accept
       }
     }, (up) => {
+      let total = 0;
       const chunks = [];
-      up.on('data', (c) => chunks.push(c));
+      up.on('data', (c) => {
+        total += c.length;
+        if (total > MAX_EXT_ASSET_BYTES) {
+          up.destroy();
+          reject(new Error('external asset exceeded maxBytes'));
+          return;
+        }
+        chunks.push(c);
+      });
+      up.on('aborted', () => reject(new Error('direct aborted')));
+      up.on('close', () => {
+        if (!up.complete) reject(new Error('direct closed prematurely'));
+      });
       up.on('end', () => resolve({
         status: up.statusCode || 502,
         ct: up.headers['content-type'] || 'application/octet-stream',
@@ -669,6 +864,7 @@ async function fetchGoogleAsset(targetHost, targetPath, ua, accept = '*/*') {
         return reject(new Error(`CONNECT ${res.statusCode}`));
       }
       const tlsSock = tls.connect({ socket: sock, servername: targetHost, ALPNProtocols: ['http/1.1'] }, () => {
+        tlsSock.setTimeout(0);
         const gReq = https.request({
           host: targetHost,
           path: targetPath,
@@ -681,8 +877,22 @@ async function fetchGoogleAsset(targetHost, targetPath, ua, accept = '*/*') {
           },
           createConnection: () => tlsSock
         }, (up) => {
+          let total = 0;
           const chunks = [];
-          up.on('data', (c) => chunks.push(c));
+          up.on('data', (c) => {
+            total += c.length;
+            if (total > MAX_EXT_ASSET_BYTES) {
+              up.destroy();
+              tlsSock.destroy();
+              reject(new Error('external asset exceeded maxBytes'));
+              return;
+            }
+            chunks.push(c);
+          });
+          up.on('aborted', () => reject(new Error('tls upstream aborted')));
+          up.on('close', () => {
+            if (!up.complete) reject(new Error('tls upstream closed prematurely'));
+          });
           up.on('end', () => resolve({
             status: up.statusCode || 502,
             ct: up.headers['content-type'] || 'application/octet-stream',
@@ -694,6 +904,7 @@ async function fetchGoogleAsset(targetHost, targetPath, ua, accept = '*/*') {
         gReq.on('error', reject);
         gReq.end();
       });
+      tlsSock.setTimeout(2500, () => tlsSock.destroy(new Error('tls handshake timeout')));
       tlsSock.on('error', reject);
     });
     cReq.on('timeout', () => cReq.destroy(new Error('proxy timeout')));
@@ -742,7 +953,10 @@ async function handleGoogleAssetProxy(req, res, prefix, targetHost, rewriteCss =
     if (r.status === 200) {
       googleCircuitOpenUntil = 0;
       const body = rewriteCss ? Buffer.from(rewriteExternalGoogleUrls(r.body.toString('utf8')), 'utf8') : r.body;
-      if (extAssetCache.size < 300) extAssetCache.set(cacheKey, { ct: r.ct, body });
+      if (body.length <= MAX_EXT_CACHE_ITEM_BYTES && extAssetCache.size < 300 && (extAssetCacheBytes + body.length) <= MAX_EXT_CACHE_TOTAL_BYTES) {
+        extAssetCache.set(cacheKey, { ct: r.ct, body });
+        extAssetCacheBytes += body.length;
+      }
       res.writeHead(200, {
         'Content-Type': r.ct,
         'Cache-Control': 'public, max-age=86400',
@@ -786,6 +1000,11 @@ function serveStandbyPage(req, res, urlObj, mode = 'standby') {
 
 // ---------- Proxy Request to Local Antigravity Language Server ----------
 async function proxyToLanguageServer(req, res, hub, overridePath = null, reqUrlObj = null, retried = false) {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !isAllowedSameOriginRequest(req)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('Cross-origin state-changing request blocked');
+    return;
+  }
   const targetPath = overridePath || req.url;
   const hubHost = hub.host || '127.0.0.1';
   const loopOrigin = `http://${hubHost}:${hub.httpPort}`;
@@ -852,8 +1071,7 @@ async function proxyToLanguageServer(req, res, hub, overridePath = null, reqUrlO
       }
 
       if (req.method === 'GET' && upRes.statusCode === 200 && ct.includes('text/html')) {
-        const stream = enc === 'gzip' ? upRes.pipe(zlib.createGunzip()) : upRes;
-        const rawText = (await readStream(stream)).toString('utf8');
+        const rawText = (await readUpstreamBody(upRes, enc)).toString('utf8');
         let finalText = rawText;
         if (rawText.includes('__APP_CONFIG__')) {
           const sessionToken = await getOrMintUiSessionToken(hub);
@@ -876,14 +1094,34 @@ async function proxyToLanguageServer(req, res, hub, overridePath = null, reqUrlO
         outHeaders['cache-control'] = 'no-store, no-transform';
       }
       res.writeHead(upRes.statusCode || 200, outHeaders);
+      const abortDownstream = () => {
+        if (!res.writableEnded) res.destroy();
+      };
+      upRes.on('aborted', abortDownstream);
+      upRes.on('error', abortDownstream);
+      upRes.on('close', () => {
+        if (!upRes.complete) abortDownstream();
+      });
+      res.on('close', () => {
+        if (!upRes.complete) upRes.destroy();
+      });
       upRes.pipe(res);
     } catch (_) {
-      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Upstream response error');
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Upstream response error');
+      } else {
+        res.destroy();
+      }
     }
   });
 
+  res.on('close', () => {
+    if (!res.writableEnded) upReq.destroy();
+  });
+
   upReq.on('error', async (err) => {
+    if (res.destroyed || res.writableEnded) return;
     invalidateHubCache();
     if (!retried && (req.method === 'GET' || req.method === 'HEAD') && !res.headersSent) {
       const freshHub = await findDesktopHub(true);
@@ -894,8 +1132,12 @@ async function proxyToLanguageServer(req, res, hub, overridePath = null, reqUrlO
         return serveStandbyPage(req, res, reqUrlObj, 'standby');
       }
     }
-    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: false, error: `Antigravity 连接中断: ${err.message}` }));
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: `Antigravity 连接中断: ${err.message}` }));
+    } else {
+      res.destroy();
+    }
   });
 
   req.pipe(upReq);
@@ -1135,7 +1377,10 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/login' || pathname.startsWith('/u/') || pathname.startsWith('/r/')) {
       const pParam = urlObj.searchParams.get('p');
       let dest = '/';
-      if (pParam) dest = pParam.startsWith('/') ? pParam : ('/' + pParam);
+      if (pParam) {
+        const candidate = pParam.startsWith('/') ? pParam : ('/' + pParam);
+        if (!candidate.startsWith('//') && !candidate.startsWith('/\\')) dest = candidate;
+      }
       res.writeHead(302, { Location: dest, 'Cache-Control': 'no-store' });
       return res.end();
     }
@@ -1159,8 +1404,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname.startsWith('/__static/') && (req.method === 'GET' || req.method === 'HEAD')) {
-      const parts = pathname.split('/');
-      const realFile = '/' + parts.slice(3).join('/');
+      const tailSegs = pathname.split('/').slice(3).filter(Boolean);
+      if (!tailSegs.length || tailSegs.some((s) => s === '.' || s === '..' || s.includes('\\'))) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Invalid static asset path');
+      }
+      const realFile = '/' + tailSegs.join('/');
       return serveCachedStaticFromLs(req, res, hub, realFile);
     }
 
@@ -1207,6 +1456,11 @@ function forwardUpgradeToHub(req, clientSocket, head, hub, allowRetry) {
 }
 
 server.on('upgrade', async (req, clientSocket, head) => {
+  if (!isAllowedSameOriginRequest(req)) {
+    clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    clientSocket.destroy();
+    return;
+  }
   if (!isAuthed(req)) {
     clientSocket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     clientSocket.destroy();
@@ -1221,6 +1475,7 @@ server.on('upgrade', async (req, clientSocket, head) => {
   forwardUpgradeToHub(req, clientSocket, head, hub, true);
 });
 
+server.headersTimeout = 30000;
 server.requestTimeout = 0;
 server.keepAliveTimeout = 65000;
 server.listen(PORT, HOST, () => {

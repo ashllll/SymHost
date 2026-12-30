@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows compatibility
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -8,12 +16,13 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from palimpsest.core.config import get_settings
 from palimpsest.ingest.archive import QuarantineWriter, RawArchive
-from palimpsest.ingest.inventory import SourceSpec, iter_source_files
+from palimpsest.ingest.inventory import SourceSpec, _local_orca_brain_dirs, iter_source_files
 from palimpsest.ingest.pipeline import ingest_jsonl_file
 from palimpsest.ingest.remote import sync_configured_remotes
 
@@ -21,7 +30,7 @@ from palimpsest.ingest.remote import sync_configured_remotes
 def append_records(path: Path, records: list[dict]) -> int:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     index_path = path.with_suffix(".index.sqlite")
-    with sqlite3.connect(index_path) as index:
+    with closing(sqlite3.connect(index_path)) as index:
         index.execute("CREATE TABLE IF NOT EXISTS records (identity TEXT PRIMARY KEY, digest TEXT)")
         count = 0
         with path.open("ab") as output:
@@ -66,6 +75,31 @@ def _resolve_metabot_db(name: str) -> Path | None:
     return None
 
 
+def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection:
+    base_uri = db_path.resolve().as_uri()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(base_uri + "?mode=ro", uri=True, timeout=10.0)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return conn
+    except sqlite3.OperationalError as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg or os.access(db_path.parent, os.W_OK):
+            raise
+        conn2 = sqlite3.connect(base_uri + "?mode=ro&immutable=1", uri=True, timeout=10.0)
+        try:
+            conn2.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            return conn2
+        except sqlite3.Error:
+            conn2.close()
+            raise
+
+
 def collect_metabot(root: Path) -> dict:
     settings = get_settings()
     owner_open_id = settings.feishu_owner_open_id.strip()
@@ -73,14 +107,21 @@ def collect_metabot(root: Path) -> dict:
     source = _resolve_metabot_db("sessions.db")
     if source is None:
         return {"session_rows": 0, "activity_rows": 0, "appended": 0, "skipped": "no_metabot_db"}
-    with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as connection:
+    with closing(_open_ro_sqlite(source)) as connection:
         connection.row_factory = sqlite3.Row
-        for row in connection.execute("""
-            SELECT message.*, session.bot_name, session.chat_id, session.working_directory
-            FROM session_messages message
-            LEFT JOIN sessions session ON message.session_id=session.id
-            ORDER BY message.id
-        """):
+        has_sess_msgs = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_messages'"
+        ).fetchone()
+        for row in (
+            connection.execute("""
+                SELECT message.*, session.bot_name, session.chat_id, session.working_directory
+                FROM session_messages message
+                LEFT JOIN sessions session ON message.session_id=session.id
+                ORDER BY message.id
+            """)
+            if has_sess_msgs
+            else []
+        ):
             records.append(
                 {
                     "id": f"session_messages:{row['id']}",
@@ -98,7 +139,7 @@ def collect_metabot(root: Path) -> dict:
     activity = _resolve_metabot_db("activity.db")
     events = []
     if activity is not None:
-        with sqlite3.connect(f"file:{activity}?mode=ro", uri=True) as connection:
+        with closing(_open_ro_sqlite(activity)) as connection:
             connection.row_factory = sqlite3.Row
             has_tbl = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_events'"
@@ -112,7 +153,7 @@ def collect_metabot(root: Path) -> dict:
                 is_prompt = row["type"] == "task_started"
                 events.append(
                     {
-                        "id": "activity_events:" + row["id"],
+                        "id": f"activity_events:{row['id']}",
                         "role": "user" if is_prompt else "assistant",
                         "timestamp": row["timestamp"],
                         "content": row["prompt"]
@@ -148,16 +189,21 @@ def collect_feishu(root: Path, attachments: Path) -> dict:
     chats_set = set(configured_chats)
     activity_db = _resolve_metabot_db("activity.db")
     if activity_db is not None and owner_open_id:
-        with sqlite3.connect(f"file:{activity_db}?mode=ro", uri=True) as connection:
-            for row in connection.execute(
-                "SELECT DISTINCT chat_id FROM activity_events "
-                "WHERE chat_id LIKE 'oc_%' AND user_id=?",
-                (owner_open_id,),
-            ):
-                if row[0]:
-                    chats_set.add(row[0])
+        with closing(_open_ro_sqlite(activity_db)) as connection:
+            has_tbl = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_events'"
+            ).fetchone()
+            if has_tbl:
+                for row in connection.execute(
+                    "SELECT DISTINCT chat_id FROM activity_events "
+                    "WHERE chat_id LIKE 'oc_%' AND user_id=?",
+                    (owner_open_id,),
+                ):
+                    if row[0]:
+                        chats_set.add(str(row[0]))
 
-    chats = sorted(chats_set)
+    import re as _re
+    chats = sorted(c for c in chats_set if _re.fullmatch(r"oc_[A-Za-z0-9_-]{1,96}", c))
     if not chats:
         return {"chats": [], "complete": True}
 
@@ -246,11 +292,26 @@ def collect_all(session) -> dict:
     home = Path.home()
     lock_path = settings.data_root / "run" / "collector.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with lock_path.open("a+") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            deadline = time.monotonic() + 120.0
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.25)
         remotes_root = settings.data_root / "sources" / "remote"
         remote_res = sync_configured_remotes(remotes_root, settings.remote_hosts)
-        metabot_res = collect_metabot(settings.data_root / "sources" / "metabot")
+        try:
+            metabot_res = collect_metabot(settings.data_root / "sources" / "metabot")
+        except Exception as exc:
+            metabot_res = {"session_rows": 0, "activity_rows": 0, "appended": 0, "error": str(exc)[:300]}
         try:
             feishu_res = collect_feishu(
                 settings.data_root / "sources" / "feishu", settings.data_root / "attachments"
@@ -263,6 +324,7 @@ def collect_all(session) -> dict:
             "feishu": feishu_res,
         }
 
+        explicit_ag = os.getenv("PALIMPSEST_ANTIGRAVITY_BRAIN_DIR", "").strip()
         local_host = socket.gethostname()
         specs: list[tuple[str, Path, str, str | None, str]] = [
             (
@@ -284,12 +346,18 @@ def collect_all(session) -> dict:
                 "*.jsonl",
             ),
             (
+                "codex_archived",
+                Path(
+                    os.getenv("PALIMPSEST_CODEX_ARCHIVED_DIR", str(home / ".codex" / "archived_sessions"))
+                ).expanduser(),
+                local_host,
+                None,
+                "*.jsonl",
+            ),
+            (
                 "antigravity",
                 Path(
-                    os.getenv(
-                        "PALIMPSEST_ANTIGRAVITY_BRAIN_DIR",
-                        str(home / ".gemini" / "antigravity" / "brain"),
-                    )
+                    explicit_ag or str(home / ".gemini" / "antigravity" / "brain")
                 ).expanduser(),
                 local_host,
                 None,
@@ -311,40 +379,91 @@ def collect_all(session) -> dict:
             ),
         ]
 
+        if not explicit_ag:
+            for orca_name, orca_bdir in _local_orca_brain_dirs(home):
+                specs.append((orca_name, orca_bdir, local_host, None, "transcript.jsonl"))
+
+        def _safe_alias_prefix(raw_alias: str) -> str:
+            if len(raw_alias) <= 44:
+                return raw_alias
+            import hashlib as _hl
+            return f"{raw_alias[:32]}_{_hl.sha1(raw_alias.encode('utf-8')).hexdigest()[:10]}"
+
+        def _remote_codex_specs(alias_k: str, mirror_dir: Path, r_host_val: str, r_home_val: str) -> list[tuple[str, Path, str, str | None, str]]:
+            safe_a = _safe_alias_prefix(alias_k)
+            cx_base = mirror_dir / "codex"
+            if (cx_base / "sessions").is_dir() or (cx_base / "archived_sessions").is_dir():
+                return [
+                    (
+                        f"{safe_a}_codex",
+                        cx_base / "sessions",
+                        r_host_val,
+                        f"{r_home_val}/.codex/sessions" if r_home_val else None,
+                        "*.jsonl",
+                    ),
+                    (
+                        f"{safe_a}_codex_archived",
+                        cx_base / "archived_sessions",
+                        r_host_val,
+                        f"{r_home_val}/.codex/archived_sessions" if r_home_val else None,
+                        "*.jsonl",
+                    ),
+                ]
+            return [
+                (
+                    f"{safe_a}_codex",
+                    cx_base,
+                    r_host_val,
+                    f"{r_home_val}/.codex/sessions" if r_home_val else None,
+                    "*.jsonl",
+                )
+            ]
+
+        seen_remote_aliases: set[str] = set()
         if isinstance(remote_res.get("hosts"), dict):
             for alias, host_info in remote_res["hosts"].items():
+                seen_remote_aliases.add(alias)
+                safe_a = _safe_alias_prefix(alias)
                 r_host = str(host_info.get("host") or f"{alias}.local")
                 r_home = str(host_info.get("remote_home") or "").rstrip("/")
                 mirror = remotes_root / alias
-                specs.extend(
-                    [
-                        (
-                            f"{alias}_claude",
-                            mirror / "claude",
-                            r_host,
-                            f"{r_home}/.claude/projects" if r_home else None,
-                            "*.jsonl",
-                        ),
-                        (
-                            f"{alias}_codex",
-                            mirror / "codex",
-                            r_host,
-                            f"{r_home}/.codex/sessions" if r_home else None,
-                            "*.jsonl",
-                        ),
-                        (
-                            f"{alias}_antigravity",
-                            mirror / "antigravity",
-                            r_host,
-                            f"{r_home}/.gemini/antigravity/brain" if r_home else None,
-                            "transcript.jsonl",
-                        ),
-                    ]
+                specs.append(
+                    (
+                        f"{safe_a}_claude",
+                        mirror / "claude",
+                        r_host,
+                        f"{r_home}/.claude/projects" if r_home else None,
+                        "*.jsonl",
+                    )
                 )
+                specs.extend(_remote_codex_specs(alias, mirror, r_host, r_home))
+                specs.append(
+                    (
+                        f"{safe_a}_antigravity",
+                        mirror / "antigravity",
+                        r_host,
+                        f"{r_home}/.gemini/antigravity/brain" if r_home else None,
+                        "transcript.jsonl",
+                    )
+                )
+
+        if remotes_root.is_dir():
+            for child in sorted(remotes_root.iterdir(), key=lambda x: x.name):
+                if not child.is_dir() or child.name.startswith(".") or child.name in seen_remote_aliases:
+                    continue
+                alias = child.name
+                safe_a = _safe_alias_prefix(alias)
+                r_host = f"{alias}.local"
+                specs.append((f"{safe_a}_claude", child / "claude", r_host, None, "*.jsonl"))
+                specs.extend(_remote_codex_specs(alias, child, r_host, ""))
+                specs.append((f"{safe_a}_antigravity", child / "antigravity", r_host, None, "transcript.jsonl"))
 
         archive = RawArchive(settings.archive_root)
         quarantine = QuarantineWriter(settings.quarantine_root)
         totals = {}
+        import re as _re_cx
+        cx_uuid_re = _re_cx.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+        seen_codex_host_uuids: set[tuple[str, str]] = set()
         for name, source_root, host, original_root, pattern in specs:
             if not source_root.exists():
                 totals[name] = {
@@ -355,7 +474,17 @@ def collect_all(session) -> dict:
                 }
                 continue
             totals[name] = {"files": 0, "messages_inserted": 0, "invalid_rows": 0}
+            is_codex_src = name.endswith(("codex", "codex_archived"))
             for path in iter_source_files(SourceSpec(name, name, source_root, glob=pattern)):
+                if is_codex_src:
+                    m_uid = cx_uuid_re.search(path.stem)
+                    if m_uid:
+                        hk = (host, m_uid.group(1).lower())
+                        if hk in seen_codex_host_uuids:
+                            continue
+                        seen_codex_host_uuids.add(hk)
+                rel_posix = path.relative_to(source_root).as_posix()
+                orig_p = f"{original_root.rstrip('/')}/{rel_posix}" if original_root else None
                 result = ingest_jsonl_file(
                     session,
                     path,
@@ -363,9 +492,7 @@ def collect_all(session) -> dict:
                     archive=archive,
                     quarantine=quarantine,
                     source_host=host,
-                    original_path=str(Path(original_root) / path.relative_to(source_root))
-                    if original_root
-                    else None,
+                    original_path=orig_p,
                 )
                 totals[name]["files"] += 1
                 totals[name]["messages_inserted"] += result.messages_inserted

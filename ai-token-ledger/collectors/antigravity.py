@@ -85,7 +85,7 @@ def _extract_tokens(obj: dict[str, Any]) -> tuple[int, int, int, int]:
 
     inp = pick("input_tokens", "inputTokens")
     out = pick("output_tokens", "outputTokens")
-    cw = pick("cache_write_tokens", "cache_creation_tokens", "cacheCreationInputTokens")
+    cw = pick("cache_write_tokens", "cache_creation_tokens", "cacheCreationInputTokens", "cache_creation_input_tokens")
     cr = pick("cache_read_tokens", "cacheReadTokens", "cache_read_input_tokens")
     return inp, out, cw, cr
 
@@ -107,6 +107,72 @@ def _normalize_step_key(conv_id: str, raw_step: Any, anon_seq: int) -> tuple[tup
     return (conv_id, f"anon_{anon_seq}"), anon_seq
 
 
+def discover_antigravity_brain_dirs(brain_dir: Path | str | None = None) -> list[Path]:
+    """Resolve one or more Antigravity brain directories (including Orca agy-sessions/*/brain)."""
+    raw_spec = brain_dir if brain_dir is not None else os.environ.get("ANTIGRAVITY_BRAIN_DIR")
+    candidates: list[Path] = []
+
+    def _expand_candidate(p: Path) -> None:
+        p = p.expanduser()
+        candidates.append(p)
+        # If caller pointed at an Orca agy-sessions root, expand */brain children too
+        try:
+            if p.is_dir():
+                for child in sorted(p.iterdir(), key=lambda x: x.name):
+                    b_sub = child / "brain"
+                    if b_sub.is_dir():
+                        candidates.append(b_sub)
+        except OSError:
+            pass
+
+    if raw_spec is not None and str(raw_spec).strip():
+        if isinstance(raw_spec, Path):
+            _expand_candidate(raw_spec)
+        else:
+            for part in str(raw_spec).split(os.pathsep):
+                part = part.strip()
+                if part:
+                    _expand_candidate(Path(part))
+    else:
+        home = Path.home()
+        candidates.append(home / ".gemini" / "antigravity" / "brain")
+        candidates.append(home / ".gemini" / "antigravity-cli" / "brain")
+
+        orca_roots: list[Path] = []
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            orca_roots.append(Path(appdata) / "orca" / "agy-sessions")
+        orca_roots.extend(
+            [
+                home / "AppData" / "Roaming" / "orca" / "agy-sessions",
+                home / "Library" / "Application Support" / "orca" / "agy-sessions",
+                home / ".config" / "orca" / "agy-sessions",
+            ]
+        )
+        for orca_root in orca_roots:
+            try:
+                if not orca_root.is_dir():
+                    continue
+                for sess_dir in sorted(orca_root.iterdir(), key=lambda x: x.name):
+                    b_dir = sess_dir / "brain"
+                    if b_dir.is_dir():
+                        candidates.append(b_dir)
+            except OSError:
+                continue
+
+    unique_dirs: list[Path] = []
+    seen_real: set[str] = set()
+    for c in candidates:
+        try:
+            key = os.path.normcase(str(c.resolve()))
+        except OSError:
+            key = os.path.normcase(str(c))
+        if key not in seen_real:
+            seen_real.add(key)
+            unique_dirs.append(c)
+    return unique_dirs
+
+
 def collect_antigravity(
     brain_dir: Path | str | None = None,
     *,
@@ -115,26 +181,27 @@ def collect_antigravity(
     tz: dt.timezone = DEFAULT_TZ,
     host_label: str | None = None,
 ) -> CollectorResult:
-    """Scan local Google Antigravity transcripts and return deduplicated UsageEvents."""
-    root = Path(
-        brain_dir
-        or os.environ.get("ANTIGRAVITY_BRAIN_DIR")
-        or (Path.home() / ".gemini" / "antigravity" / "brain")
-    ).expanduser()
+    """Scan local Google Antigravity & Orca agy-sessions transcripts and return deduplicated UsageEvents."""
+    roots = discover_antigravity_brain_dirs(brain_dir)
     host = host_label or socket.gethostname() or "local"
 
-    try:
-        if not root.exists() or not root.is_dir():
-            return CollectorResult(
-                source="antigravity",
-                available=False,
-                diagnostics={"brain_dir": str(root), "reason": "directory_not_found"},
-            )
-    except OSError as exc:
+    valid_roots: list[Path] = []
+    last_err: str | None = None
+    for r in roots:
+        try:
+            if r.exists() and r.is_dir():
+                valid_roots.append(r)
+        except OSError as exc:
+            last_err = str(exc)
+
+    if not valid_roots:
+        diag: dict[str, Any] = {"brain_dir": str(roots[0]) if roots else "", "reason": "directory_not_found"}
+        if last_err:
+            diag["error"] = last_err
         return CollectorResult(
             source="antigravity",
             available=False,
-            diagnostics={"brain_dir": str(root), "error": str(exc)},
+            diagnostics=diag,
         )
 
     mtime_floor = (start_dt - dt.timedelta(days=2)).timestamp() if start_dt else None
@@ -145,96 +212,103 @@ def collect_antigravity(
     unreadable_files = 0
     family_totals: dict[str, int] = {}
 
-    try:
-        with os.scandir(root) as it:
-            conv_entries = sorted(list(it), key=lambda e: e.name)
-    except OSError as exc:
+    conv_paths_map: dict[str, list[Path]] = {}
+    for root in valid_roots:
+        try:
+            with os.scandir(root) as it:
+                conv_entries = sorted(list(it), key=lambda e: e.name)
+        except OSError as exc:
+            last_err = str(exc)
+            continue
+        for entry in conv_entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            conv_paths_map.setdefault(entry.name, []).append(Path(entry.path))
+
+    if not conv_paths_map and last_err and len(valid_roots) == 1:
         return CollectorResult(
             source="antigravity",
             available=False,
-            diagnostics={"brain_dir": str(root), "error": str(exc)},
+            diagnostics={"brain_dir": str(valid_roots[0]), "error": last_err},
         )
 
-    for entry in conv_entries:
-        try:
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-        except OSError:
-            continue
-
-        conv_id = entry.name
-        transcript_path = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
-        try:
-            st = transcript_path.stat()
-        except OSError:
-            continue
-
-        if mtime_floor is not None and st.st_mtime < mtime_floor:
-            continue
-
-        try:
-            fh = transcript_path.open("r", encoding="utf-8", errors="ignore")
-        except OSError:
-            unreadable_files += 1
-            continue
-
-        files_scanned += 1
+    for conv_id in sorted(conv_paths_map.keys()):
         conv_steps: dict[tuple[str, Any], dict[str, Any]] = {}
         first_known_model: str = ""
-        last_known_model: str = ""
-        anon_seq = 0
 
-        try:
-            with fh:
-                for line in fh:
-                    if "tokens" not in line and "Tokens" not in line and '"model"' not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except (ValueError, TypeError, RecursionError):
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
+        for conv_dir in conv_paths_map[conv_id]:
+            anon_seq = 0
+            last_known_model: str = ""
+            transcript_path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                st = transcript_path.stat()
+            except OSError:
+                continue
 
-                    raw_model = safe_str(obj.get("model"))
-                    if raw_model:
-                        if not first_known_model:
-                            first_known_model = raw_model
-                        last_known_model = raw_model
+            if mtime_floor is not None and st.st_mtime < mtime_floor:
+                continue
 
-                    inp, out, cw, cr = _extract_tokens(obj)
-                    total = inp + out + cw + cr
-                    if total <= 0:
-                        continue
+            try:
+                fh = transcript_path.open("r", encoding="utf-8", errors="ignore")
+            except OSError:
+                unreadable_files += 1
+                continue
 
-                    dedup_key, anon_seq = _normalize_step_key(conv_id, obj.get("step_index"), anon_seq)
-                    stamp = safe_parse_timestamp(
-                        obj.get("created_at") if obj.get("created_at") is not None else obj.get("timestamp"),
-                        st.st_mtime,
-                        tz,
-                    )
-                    if stamp is None:
-                        continue
+            files_scanned += 1
+            try:
+                with fh:
+                    for line in fh:
+                        if "tokens" not in line and "Tokens" not in line and '"model"' not in line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except (ValueError, TypeError, RecursionError):
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
 
-                    rec_data = {
-                        "stamp": stamp,
-                        "raw_model": raw_model or last_known_model,
-                        "inp": inp,
-                        "out": out,
-                        "cw": cw,
-                        "cr": cr,
-                        "total": total,
-                    }
+                        raw_model = safe_str(obj.get("model"))
+                        if raw_model:
+                            if not first_known_model:
+                                first_known_model = raw_model
+                            last_known_model = raw_model
 
-                    if dedup_key in conv_steps:
-                        deduplicated += 1
-                        if total >= conv_steps[dedup_key]["total"]:
+                        inp, out, cw, cr = _extract_tokens(obj)
+                        total = inp + out + cw + cr
+                        if total <= 0:
+                            continue
+
+                        dedup_key, anon_seq = _normalize_step_key(conv_id, obj.get("step_index"), anon_seq)
+                        stamp = safe_parse_timestamp(
+                            obj.get("created_at") if obj.get("created_at") is not None else obj.get("timestamp"),
+                            st.st_mtime,
+                            tz,
+                        )
+                        if stamp is None:
+                            continue
+
+                        rec_data = {
+                            "stamp": stamp,
+                            "raw_model": raw_model or last_known_model,
+                            "inp": inp,
+                            "out": out,
+                            "cw": cw,
+                            "cr": cr,
+                            "total": total,
+                        }
+
+                        if dedup_key in conv_steps:
+                            deduplicated += 1
+                            if total >= conv_steps[dedup_key]["total"]:
+                                conv_steps[dedup_key] = rec_data
+                        else:
                             conv_steps[dedup_key] = rec_data
-                    else:
-                        conv_steps[dedup_key] = rec_data
-        except OSError:
-            unreadable_files += 1
-            continue
+            except OSError:
+                unreadable_files += 1
+                continue
 
         for rec in conv_steps.values():
             stamp = rec["stamp"]

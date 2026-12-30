@@ -147,14 +147,25 @@ def _sync_single_file(
         return
     temporary = local.with_suffix(local.suffix + ".download")
     start = 0
+    remaining = entry.st_size
     with sftp.open(remote, "rb") as source:
         if append_only and local.exists() and entry.st_size > local.stat().st_size:
-            amount = min(4096, local.stat().st_size)
+            local_sz = local.stat().st_size
+            head_amt = min(4096, local_sz)
             with local.open("rb") as prior:
-                unchanged = prior.read(amount) == source.read(amount)
-            if unchanged:
+                head_ok = prior.read(head_amt) == source.read(head_amt)
+                tail_ok = True
+                ends_nl = True
+                if head_ok and local_sz > 0:
+                    tail_amt = min(4096, local_sz)
+                    prior.seek(local_sz - tail_amt)
+                    source.seek(local_sz - tail_amt)
+                    p_tail = prior.read(tail_amt)
+                    tail_ok = p_tail == source.read(tail_amt)
+                    ends_nl = p_tail.endswith(b"\n")
+            if head_ok and tail_ok and ends_nl:
                 shutil.copyfile(local, temporary)
-                start = local.stat().st_size
+                start = local_sz
         source.seek(start)
         with temporary.open("ab" if start else "wb") as target:
             remaining = entry.st_size - start
@@ -167,6 +178,12 @@ def _sync_single_file(
                 totals["downloaded_bytes"] += len(chunk)
             target.flush()
             os.fsync(target.fileno())
+    if remaining != 0:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise IOError(f"Remote file truncated during SFTP sync: {remote} (missing {remaining} bytes)")
     temporary.chmod(0o600)
     os.utime(temporary, (entry.st_mtime, entry.st_mtime))
     os.replace(temporary, local)
@@ -185,7 +202,22 @@ def sync_remote_host(spec: RemoteHostSpec, mirror_root: Path) -> dict:
         remote_home = spec.remote_home
         if not remote_home:
             _, out_home, _ = client.exec_command("printf %s \"$HOME\"", timeout=15)
-            remote_home = out_home.read().decode().strip() or f"/Users/{spec.user}"
+            probed = out_home.read().decode(errors="ignore").strip()
+            if not probed or "$HOME" in probed or "%" in probed:
+                _, out_win, _ = client.exec_command("cmd /c echo %USERPROFILE%", timeout=15)
+                win_home = out_win.read().decode(errors="ignore").strip()
+                if len(win_home) >= 3 and win_home[1:3] in (":\\", ":/"):
+                    probed = "/" + win_home.replace("\\", "/").lstrip("/")
+            elif len(probed) >= 3 and probed[1:3] in (":\\", ":/"):
+                probed = "/" + probed.replace("\\", "/").lstrip("/")
+            elif "\\" in probed:
+                probed = probed.replace("\\", "/")
+            remote_home = probed or f"/Users/{spec.user}"
+        else:
+            if len(remote_home) >= 3 and remote_home[1:3] in (":\\", ":/"):
+                remote_home = "/" + remote_home.replace("\\", "/").lstrip("/")
+            else:
+                remote_home = remote_home.replace("\\", "/")
 
         sftp = client.open_sftp()
         totals = {
@@ -197,12 +229,15 @@ def sync_remote_host(spec: RemoteHostSpec, mirror_root: Path) -> dict:
             "unchanged": 0,
         }
 
-        # 1. Claude Code & Codex JSONL trees
-        for kind, rel_root in [
-            ("claude", ".claude/projects"),
-            ("codex", ".codex/sessions"),
+        # 1. Claude Code & Codex JSONL trees (active + archived_sessions)
+        for kind, rel_root, sub_dst in [
+            ("claude", ".claude/projects", ""),
+            ("codex", ".codex/sessions", "sessions"),
+            ("codex", ".codex/archived_sessions", "archived_sessions"),
         ]:
             source_root = f"{remote_home.rstrip('/')}/{rel_root}"
+            dst_root = (mirror_root / kind / sub_dst) if sub_dst else (mirror_root / kind)
+            seen_local_files: set[Path] = set()
             try:
                 sftp.stat(source_root)
             except OSError:
@@ -219,26 +254,59 @@ def sync_remote_host(spec: RemoteHostSpec, mirror_root: Path) -> dict:
                         continue
                     if not stat.S_ISREG(entry.st_mode) or not remote.endswith(".jsonl"):
                         continue
-                    local = mirror_root / kind / Path(remote).relative_to(source_root)
+                    rel_tail = Path(remote).relative_to(source_root)
+                    local = dst_root / rel_tail
+                    seen_local_files.add(local.resolve())
                     _sync_single_file(sftp, remote, entry, local, totals, append_only=True)
+            if kind == "codex" and sub_dst == "sessions" and dst_root.is_dir():
+                for existing_fp in list(dst_root.rglob("*.jsonl")):
+                    if existing_fp.resolve() not in seen_local_files:
+                        try:
+                            existing_fp.unlink()
+                        except OSError:
+                            pass
 
-        # 2. Antigravity brain transcripts
-        ag_root = f"{remote_home.rstrip('/')}/.gemini/antigravity/brain"
-        try:
-            brain_entries = sftp.listdir_attr(ag_root)
-        except OSError:
-            brain_entries = []
-        for entry in brain_entries:
-            if not stat.S_ISDIR(entry.st_mode):
-                continue
-            conv_id = entry.filename
-            remote = f"{ag_root}/{conv_id}/.system_generated/logs/transcript.jsonl"
+        # 2. Antigravity & Orca agy-sessions brain transcripts
+        ag_roots = [
+            f"{remote_home.rstrip('/')}/.gemini/antigravity/brain",
+            f"{remote_home.rstrip('/')}/.gemini/antigravity-cli/brain",
+        ]
+        for orca_rel in (
+            "AppData/Roaming/orca/agy-sessions",
+            "Library/Application Support/orca/agy-sessions",
+            ".config/orca/agy-sessions",
+        ):
+            orca_base = f"{remote_home.rstrip('/')}/{orca_rel}"
             try:
-                t_stat = sftp.stat(remote)
+                for sess_entry in sftp.listdir_attr(orca_base):
+                    if stat.S_ISDIR(sess_entry.st_mode):
+                        ag_roots.append(f"{orca_base}/{sess_entry.filename}/brain")
             except OSError:
                 continue
-            if not stat.S_ISREG(t_stat.st_mode) or t_stat.st_size == 0:
+
+        best_ag_files: dict[str, tuple[str, Any]] = {}
+        for ag_root in ag_roots:
+            try:
+                brain_entries = sftp.listdir_attr(ag_root)
+            except OSError:
                 continue
+            for entry in brain_entries:
+                if not stat.S_ISDIR(entry.st_mode):
+                    continue
+                conv_id = entry.filename
+                remote = f"{ag_root}/{conv_id}/.system_generated/logs/transcript.jsonl"
+                try:
+                    t_stat = sftp.stat(remote)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(t_stat.st_mode) or t_stat.st_size == 0:
+                    continue
+                prev = best_ag_files.get(conv_id)
+                if prev is None or (t_stat.st_size, t_stat.st_mtime) > (prev[1].st_size, prev[1].st_mtime):
+                    best_ag_files[conv_id] = (remote, t_stat)
+
+        for conv_id in sorted(best_ag_files.keys()):
+            remote, t_stat = best_ag_files[conv_id]
             local = (
                 mirror_root
                 / "antigravity"
@@ -279,5 +347,16 @@ def sync_configured_remotes(remotes_root: Path, raw_config: str | None = None) -
         return {"enabled": False, "hosts": {}}
     results: dict[str, dict] = {}
     for spec in specs:
-        results[spec.alias] = sync_remote_host(spec, remotes_root / spec.alias)
+        try:
+            results[spec.alias] = sync_remote_host(spec, remotes_root / spec.alias)
+        except Exception as exc:
+            results[spec.alias] = {
+                "alias": spec.alias,
+                "host": spec.host,
+                "ok": False,
+                "error": str(exc)[:300],
+                "files": 0,
+                "downloaded_bytes": 0,
+                "unchanged": 0,
+            }
     return {"enabled": True, "hosts": results}

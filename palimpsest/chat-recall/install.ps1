@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.FullName
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
 $RecallPy = Join-Path $ScriptDir "recall.py"
 $TargetCmd = Join-Path $BinDir "recall.cmd"
 $TaskName = "PalimpsestChatRecallSync"

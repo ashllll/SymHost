@@ -33,10 +33,24 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None  # type: ignore[assignment]
 
 DEFAULT_DB = os.environ.get("CHAT_RECALL_DB") or os.path.expanduser(
     "~/.local/share/chat-recall/recall.db"
@@ -69,6 +83,13 @@ _FILE_ATTACHMENT_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _CLAUDE_AGENT_FILE_RE = re.compile(r"^agent-[A-Za-z0-9_-]+\.jsonl(?:\..*)?$")
+_CODEX_UUID_TAIL_RE = re.compile(
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
+_FTS_SCHEMA_KEY = "__schema:fts_ver"
+_FTS_SCHEMA_VER = 2
+_INPROC_DB_LOCKS_GUARD = threading.Lock()
+_INPROC_DB_LOCKS: dict[str, threading.RLock] = {}
 
 _EXCLUDED_PATH_PARTS = {
     "node_modules",
@@ -76,9 +97,18 @@ _EXCLUDED_PATH_PARTS = {
     "secrets",
     "secret",
     "credentials",
-    "token",
     "subagents",
 }
+_SENSITIVE_FILENAME_TOKENS = (
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "credential",
+    "secret",
+)
+_SENSITIVE_EXACT_FILENAMES = {"auth.json", "auth.jsonl", "tokens.json", "tokens.jsonl", "oauth.json"}
 _TOOL_BLOCK_TYPES = {
     "tool_use",
     "tool_result",
@@ -134,7 +164,130 @@ def _is_safe_log_path(path: Path) -> bool:
     if lower_parts & _EXCLUDED_PATH_PARTS:
         return False
     fname = path.name.lower()
-    return not any(tok in fname for tok in ("auth", "credential", "secret", "token"))
+    if fname in _SENSITIVE_EXACT_FILENAMES:
+        return False
+    return not any(tok in fname for tok in _SENSITIVE_FILENAME_TOKENS)
+
+
+def _ro_sqlite_uri(path_str: str) -> str:
+    return Path(path_str).resolve().as_uri() + "?mode=ro"
+
+
+def _is_tty(stream: Any) -> bool:
+    return bool(stream is not None and hasattr(stream, "isatty") and stream.isatty())
+
+
+def _safe_out(msg: str = "", *, err: bool = False) -> None:
+    target = sys.stderr if err else sys.stdout
+    if target is not None:
+        try:
+            print(msg, file=target)
+        except Exception:
+            pass
+
+
+def _connect_ro_sqlite(path_str: str, timeout: float = 10.0) -> sqlite3.Connection:
+    """Open SQLite read-only, falling back to immutable=1 ONLY when DB resides on a genuinely read-only mount."""
+    db_file = Path(path_str).resolve()
+    base_uri = db_file.as_uri()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(base_uri + "?mode=ro", uri=True, timeout=timeout)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return conn
+    except sqlite3.OperationalError as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        msg = str(exc).lower()
+        # NEVER fall back to immutable=1 on SQLITE_BUSY/locked or on a writable directory (would ignore -wal and risk corruption)
+        if "locked" in msg or "busy" in msg or os.access(db_file.parent, os.W_OK):
+            raise
+        conn2 = sqlite3.connect(base_uri + "?mode=ro&immutable=1", uri=True, timeout=timeout)
+        try:
+            conn2.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            return conn2
+        except sqlite3.Error:
+            conn2.close()
+            raise
+
+
+@contextmanager
+def _acquire_db_sync_lock(db_path: str, timeout_sec: float = 30.0) -> Iterator[None]:
+    """Serialize multi-thread and multi-process writers on db_path to protect contentless FTS5 integrity."""
+    abs_db = os.path.normcase(os.path.abspath(db_path))
+    with _INPROC_DB_LOCKS_GUARD:
+        tlock = _INPROC_DB_LOCKS.get(abs_db)
+        if tlock is None:
+            tlock = threading.RLock()
+            _INPROC_DB_LOCKS[abs_db] = tlock
+
+    lock_fp = Path(os.path.abspath(db_path) + ".lock")
+    with tlock:
+        fh = None
+        try:
+            lock_fp.parent.mkdir(parents=True, exist_ok=True)
+            fh = lock_fp.open("a+")
+        except OSError:
+            fh = None
+        acquired_os = False
+        if fh is not None:
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                try:
+                    if _fcntl is not None:
+                        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        acquired_os = True
+                        break
+                    elif _msvcrt is not None:
+                        fh.seek(0)
+                        _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                        acquired_os = True
+                        break
+                    else:
+                        break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for chat-recall write lock: {lock_fp}")
+                    time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if fh is not None:
+                if acquired_os:
+                    try:
+                        if _fcntl is not None:
+                            _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                        elif _msvcrt is not None:
+                            fh.seek(0)
+                            _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
+@contextmanager
+def _write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Execute a write block inside an explicit BEGIN IMMEDIATE transaction (no deferred read-before-lock races)."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
 
 
 def _safe_rglob(root: Path, pattern: str) -> list[Path]:
@@ -171,15 +324,17 @@ def cjk_index_text(text: str) -> str:
             else:
                 for i in range(n - 1):
                     tokens.append(seg[i : i + 2])
-                if n <= 4:
-                    for ch in seg:
-                        tokens.append(ch)
+                for ch in seg:
+                    tokens.append(ch)
         else:
             low = seg.lower()
+            alnum_parts = [sub for sub in re.split(r"[.\-_]+", low) if sub]
+            if not alnum_parts:
+                continue
             tokens.append(low)
-            if "." in low or "-" in low or "_" in low:
-                for sub in re.split(r"[.\-_]+", low):
-                    if sub and sub != low:
+            if len(alnum_parts) > 1 or alnum_parts[0] != low:
+                for sub in alnum_parts:
+                    if sub != low:
                         tokens.append(sub)
     return " ".join(tokens)
 
@@ -208,15 +363,35 @@ def build_fts_query(raw_query: str) -> tuple[str, list[str]]:
                     sub_tokens.append('"' + " ".join(bigrams) + '"')
             else:
                 clean = seg.lower().replace('"', "")
-                if clean:
-                    sub_tokens.append(f'"{clean}"')
+                alnum_parts = [s for s in re.split(r"[.\-_]+", clean) if s]
+                if len(alnum_parts) == 1:
+                    sub_tokens.append(f'"{alnum_parts[0]}"')
+                elif len(alnum_parts) > 1:
+                    sub_tokens.append('"' + " ".join(alnum_parts) + '"')
         if sub_tokens:
             fts_clauses.append(" AND ".join(sub_tokens))
     return " AND ".join(fts_clauses), exact_terms
 
 
+_ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$")
+_COMPACT_TZ_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+
+
+def _normalize_iso_py39(raw: str) -> str:
+    s = raw.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    else:
+        s = _COMPACT_TZ_RE.sub(r"\1:\2", s)
+    m = _ISO_FRAC_RE.match(s)
+    if m:
+        head, frac, tz_tail = m.group(1), m.group(2), m.group(3)
+        s = f"{head}.{frac[:6].ljust(6, '0')}{tz_tail}"
+    return s
+
+
 def normalize_iso(ts: Any) -> str:
-    """统一时间戳为本地时区 YYYY-MM-DD HH:MM:SS，兼容秒/毫秒/微秒/纳秒并防御越界值。"""
+    """统一时间戳为本地时区 YYYY-MM-DD HH:MM:SS，兼容秒/毫秒/微秒/纳秒与 Python 3.9，防御越界值。"""
     if ts is None or ts == "" or isinstance(ts, (bool, dict, list)):
         return ""
     if isinstance(ts, (int, float)):
@@ -245,7 +420,7 @@ def normalize_iso(ts: Any) -> str:
         except (ValueError, OverflowError):
             return ""
     try:
-        s_clean = s.replace("Z", "+00:00")
+        s_clean = _normalize_iso_py39(s)
         dt = datetime.fromisoformat(s_clean)
         if dt.tzinfo is not None:
             dt = dt.astimezone()
@@ -315,47 +490,92 @@ def extract_content_text(content: Any) -> tuple[str, bool]:
     return "", False
 
 
-def init_db(db_path: str) -> sqlite3.Connection:
-    parent = os.path.dirname(os.path.abspath(db_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=30.0)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    conn.executescript(
+def _rebuild_fts_locked(conn: sqlite3.Connection) -> None:
+    """Atomically rebuild contentless FTS5 table from `messages` (caller must hold _write_tx)."""
+    conn.execute("DROP TABLE IF EXISTS messages_fts")
+    conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS sync_state (
-            source_key TEXT PRIMARY KEY,
-            mtime REAL NOT NULL,
-            size INTEGER NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source TEXT NOT NULL,
-            conv_id TEXT NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            role TEXT NOT NULL,
-            step_index INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT '',
-            content TEXT NOT NULL,
-            source_key TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_messages_source_key ON messages(source_key);
-        CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(source, conv_id, step_index);
-        CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
             search_text,
             title_search,
             content='',
             tokenize='unicode61 remove_diacritics 2'
-        );
+        )
         """
     )
+    cur = conn.cursor()
+    for row_id, content, title in conn.execute("SELECT id, content, title FROM messages ORDER BY id ASC"):
+        cur.execute(
+            "INSERT INTO messages_fts(rowid, search_text, title_search) VALUES (?, ?, ?)",
+            (row_id, cjk_index_text(str(content or "")), cjk_index_text(str(title or ""))),
+        )
+    mark_synced(conn, _FTS_SCHEMA_KEY, time.time(), _FTS_SCHEMA_VER)
+
+
+def init_db(db_path: str) -> sqlite3.Connection:
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    with _write_tx(conn):
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_state (
+                source_key TEXT PRIMARY KEY,
+                mtime REAL NOT NULL,
+                size INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                conv_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL,
+                step_index INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                source_key TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_source_key ON messages(source_key)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(source, conv_id, step_index)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hub_push_state (
+                hub_url TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                mtime REAL NOT NULL,
+                size INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (hub_url, source_key)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                search_text,
+                title_search,
+                content='',
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """
+        )
+        ver_row = conn.execute(
+            "SELECT size FROM sync_state WHERE source_key = ?", (_FTS_SCHEMA_KEY,)
+        ).fetchone()
+        if not ver_row or int(ver_row[0]) != _FTS_SCHEMA_VER:
+            _rebuild_fts_locked(conn)
     return conn
 
 
@@ -470,13 +690,12 @@ def _load_ag_titles(summaries_db: str) -> dict[str, tuple[str, str]]:
     try:
         if not os.path.exists(summaries_db):
             return titles
-        ro = sqlite3.connect(f"file:{summaries_db}?mode=ro", uri=True, timeout=5.0)
-        for cid, title, lmt in ro.execute(
-            "SELECT conversation_id, title, last_modified_time FROM conversation_summaries"
-        ):
-            if cid:
-                titles[str(cid)] = (str(title or ""), normalize_iso(lmt))
-        ro.close()
+        with closing(_connect_ro_sqlite(summaries_db, timeout=5.0)) as ro:
+            for cid, title, lmt in ro.execute(
+                "SELECT conversation_id, title, last_modified_time FROM conversation_summaries"
+            ):
+                if cid:
+                    titles[str(cid)] = (str(title or ""), normalize_iso(lmt))
     except Exception:
         pass
     return titles
@@ -491,32 +710,112 @@ def _clean_ag_user_content(text: str) -> str:
     return clean_dialogue_text(text)
 
 
+def _discover_ag_homes() -> list[str]:
+    """发现本机 Antigravity 与 Orca agy-sessions 目录（显式设置环境变量时仅使用显式路径以保障测试隔离）。"""
+    explicit = (
+        os.environ.get("CHAT_RECALL_ANTIGRAVITY_HOME", "").strip()
+        or os.environ.get("CHAT_RECALL_ANTIGRAVITY_BRAIN_DIR", "").strip()
+    )
+    homes: list[str] = []
+    if explicit:
+        for part in explicit.split(os.pathsep):
+            p = part.strip()
+            if not p:
+                continue
+            exp = os.path.expanduser(p)
+            homes.append(exp)
+            # 若指向 Orca agy-sessions 根目录，自动展开包含 brain 的会话子目录
+            try:
+                if os.path.isdir(exp):
+                    for child in sorted(os.listdir(exp)):
+                        sub = os.path.join(exp, child)
+                        if os.path.isdir(os.path.join(sub, "brain")):
+                            homes.append(sub)
+            except OSError:
+                pass
+    else:
+        homes.append(os.path.expanduser("~/.gemini/antigravity"))
+        homes.append(os.path.expanduser("~/.gemini/antigravity-cli"))
+        orca_roots: list[str] = []
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            orca_roots.append(os.path.join(appdata, "orca", "agy-sessions"))
+        orca_roots.extend(
+            [
+                os.path.expanduser("~/AppData/Roaming/orca/agy-sessions"),
+                os.path.expanduser("~/Library/Application Support/orca/agy-sessions"),
+                os.path.expanduser("~/.config/orca/agy-sessions"),
+            ]
+        )
+        for orca_root in orca_roots:
+            try:
+                if not os.path.isdir(orca_root):
+                    continue
+                for sess in sorted(os.listdir(orca_root)):
+                    sub = os.path.join(orca_root, sess)
+                    if os.path.isdir(os.path.join(sub, "brain")):
+                        homes.append(sub)
+            except OSError:
+                continue
+
+    unique: list[str] = []
+    seen: set[str] = set()
+    for h in homes:
+        try:
+            real = os.path.realpath(h)
+        except OSError:
+            real = h
+        if real not in seen:
+            seen.add(real)
+            unique.append(h)
+    return unique
+
+
 def sync_antigravity(conn: sqlite3.Connection, force: bool = False) -> dict:
-    ag_home = _env_path("CHAT_RECALL_ANTIGRAVITY_HOME", "~/.gemini/antigravity")
-    brain_glob = os.path.join(ag_home, "brain", "*", ".system_generated", "logs", "transcript.jsonl")
-    summaries_db = os.path.join(ag_home, "conversation_summaries.db")
+    ag_homes = _discover_ag_homes()
 
     stats = {"files_checked": 0, "files_updated": 0, "msgs_added": 0}
-    titles = _load_ag_titles(summaries_db)
+    titles: dict[str, tuple[str, str]] = {}
+    summaries_dbs: list[str] = []
+    for ag_home in ag_homes:
+        sdb = os.path.join(ag_home, "conversation_summaries.db")
+        if os.path.exists(sdb):
+            summaries_dbs.append(sdb)
+            for k, v in _load_ag_titles(sdb).items():
+                if k not in titles or (v[0] and not titles[k][0]):
+                    titles[k] = v
+
     indexed_conv_ids: set[str] = set()
     active_keys: set[str] = set()
 
-    try:
-        matched_paths = sorted(glob.glob(brain_glob))
-    except OSError:
-        matched_paths = []
-
-    for path in matched_paths:
-        parts = Path(path).parts
+    # 若同一 conv_id 出现在多个目录，选取文件最大（或最新）的一份转录为准
+    conv_best_file: dict[str, tuple[str, os.stat_result]] = {}
+    for ag_home in ag_homes:
+        brain_dir = os.path.join(ag_home, "brain")
+        if os.path.isdir(os.path.join(ag_home, ".system_generated")) or (
+            not os.path.isdir(brain_dir) and os.path.basename(ag_home.rstrip("/\\")) == "brain"
+        ):
+            brain_dir = ag_home
+        brain_glob = os.path.join(brain_dir, "*", ".system_generated", "logs", "transcript.jsonl")
         try:
-            b_idx = parts.index("brain")
-            conv_id = parts[b_idx + 1]
-        except (ValueError, IndexError):
-            continue
-        try:
-            st = os.stat(path)
+            paths = sorted(glob.glob(brain_glob))
         except OSError:
             continue
+        for path in paths:
+            p_obj = Path(path)
+            if len(p_obj.parts) < 4:
+                continue
+            conv_id = p_obj.parts[-4]
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            prev = conv_best_file.get(conv_id)
+            if prev is None or (st.st_size, st.st_mtime) > (prev[1].st_size, prev[1].st_mtime):
+                conv_best_file[conv_id] = (path, st)
+
+    for conv_id in sorted(conv_best_file.keys()):
+        path, st = conv_best_file[conv_id]
 
         stats["files_checked"] += 1
         indexed_conv_ids.add(conv_id)
@@ -583,7 +882,9 @@ def sync_antigravity(conn: sqlite3.Connection, force: bool = False) -> dict:
                                 )
                             )
         except OSError:
-            active_keys.discard(source_key)
+            if not os.path.exists(path):
+                active_keys.discard(source_key)
+                indexed_conv_ids.discard(conv_id)
             continue
 
         if title:
@@ -596,28 +897,38 @@ def sync_antigravity(conn: sqlite3.Connection, force: bool = False) -> dict:
 
     prune_removed_keys(conn, "ag:", active_keys)
 
-    try:
-        summaries_stat = os.stat(summaries_db) if os.path.exists(summaries_db) else None
-    except OSError:
-        summaries_stat = None
-
-    if summaries_stat is not None:
-        source_key = "ag_fts_fallback"
+    transcript_conv_ids = set(indexed_conv_ids)
+    claimed_fb_cids: set[str] = set()
+    active_fb_keys: set[str] = set()
+    for db_idx, summaries_db in enumerate(summaries_dbs):
+        try:
+            summaries_stat = os.stat(summaries_db) if os.path.exists(summaries_db) else None
+        except OSError:
+            summaries_stat = None
+        if summaries_stat is None:
+            continue
+        source_key = f"ag_fts_fallback:{db_idx}"
+        active_fb_keys.add(source_key)
+        db_cids: set[str] = set()
         if need_sync(conn, source_key, summaries_stat.st_mtime, summaries_stat.st_size, force):
             records = []
+            read_ok = False
             try:
-                ro = sqlite3.connect(f"file:{summaries_db}?mode=ro", uri=True, timeout=5.0)
-                rows = ro.execute(
-                    """
-                    SELECT conversation_id, chunk_index, title, user_body, agent_body, last_modified_time
-                    FROM conversations_fts
-                    """
-                ).fetchall()
-                ro.close()
+                with closing(_connect_ro_sqlite(summaries_db, timeout=5.0)) as ro:
+                    rows = ro.execute(
+                        """
+                        SELECT conversation_id, chunk_index, title, user_body, agent_body, last_modified_time
+                        FROM conversations_fts
+                        """
+                    ).fetchall()
+                read_ok = True
                 for cid, chunk_idx, title, u_body, a_body, lmt in rows:
-                    if not cid or str(cid) in indexed_conv_ids:
+                    if not cid:
                         continue
                     cid_s = str(cid)
+                    if cid_s in transcript_conv_ids or cid_s in claimed_fb_cids:
+                        continue
+                    db_cids.add(cid_s)
                     t_title, t_time = titles.get(cid_s, (str(title or ""), ""))
                     final_title = str(title or t_title or "")
                     created = t_time or normalize_iso(lmt)
@@ -649,12 +960,30 @@ def sync_antigravity(conn: sqlite3.Connection, force: bool = False) -> dict:
                             )
                         )
             except Exception:
-                pass
-            delete_by_source_key(conn, source_key)
-            stats["msgs_added"] += insert_messages(conn, records)
-            mark_synced(conn, source_key, summaries_stat.st_mtime, summaries_stat.st_size)
-            stats["files_updated"] += 1
+                read_ok = False
+            if read_ok:
+                delete_by_source_key(conn, source_key)
+                stats["msgs_added"] += insert_messages(conn, records)
+                mark_synced(conn, source_key, summaries_stat.st_mtime, summaries_stat.st_size)
+                stats["files_updated"] += 1
+            else:
+                for (existing_cid,) in conn.execute(
+                    "SELECT DISTINCT conv_id FROM messages WHERE source_key = ?", (source_key,)
+                ):
+                    if existing_cid:
+                        db_cids.add(str(existing_cid))
+        else:
+            for (existing_cid,) in conn.execute(
+                "SELECT DISTINCT conv_id FROM messages WHERE source_key = ?", (source_key,)
+            ):
+                if existing_cid:
+                    db_cids.add(str(existing_cid))
+        claimed_fb_cids.update(db_cids)
 
+    # Clean up legacy pre-0.2 unindexed key "ag_fts_fallback" if present
+    delete_by_source_key(conn, "ag_fts_fallback")
+    conn.execute("DELETE FROM sync_state WHERE source_key = 'ag_fts_fallback'")
+    prune_removed_keys(conn, "ag_fts_fallback:", active_fb_keys)
     return stats
 
 
@@ -673,7 +1002,7 @@ def sync_claude_code(conn: sqlite3.Connection, force: bool = False) -> dict:
             continue
         try:
             st = path.stat()
-            rel = str(path.relative_to(projects_dir))
+            rel = path.relative_to(projects_dir).as_posix()
         except (OSError, ValueError):
             continue
 
@@ -740,7 +1069,8 @@ def sync_claude_code(conn: sqlite3.Connection, force: bool = False) -> dict:
                     )
                     step_idx += 1
         except OSError:
-            active_keys.discard(source_key)
+            if not path.exists():
+                active_keys.discard(source_key)
             continue
 
         title = (
@@ -768,122 +1098,145 @@ def sync_codex(conn: sqlite3.Connection, force: bool = False) -> dict:
     sessions_dir = Path(_env_path("CHAT_RECALL_CODEX_SESSIONS_DIR", "~/.codex/sessions"))
     stats = {"files_checked": 0, "files_updated": 0, "msgs_added": 0}
 
+    scan_roots: list[tuple[Path, str]] = []
+    if (sessions_dir / "sessions").is_dir() or (sessions_dir / "archived_sessions").is_dir():
+        if (sessions_dir / "sessions").is_dir():
+            scan_roots.append((sessions_dir / "sessions", "codex:"))
+        if (sessions_dir / "archived_sessions").is_dir():
+            scan_roots.append((sessions_dir / "archived_sessions", "codex:archived/"))
+    else:
+        scan_roots.append((sessions_dir, "codex:"))
+        if sessions_dir.name == "sessions":
+            arch_sibling = sessions_dir.parent / "archived_sessions"
+            if arch_sibling.is_dir():
+                scan_roots.append((arch_sibling, "codex:archived/"))
+
     active_keys: set[str] = set()
-    for path in _safe_rglob(sessions_dir, "*.jsonl"):
-        if not _is_safe_log_path(path):
-            continue
-        try:
-            st = path.stat()
-            rel = str(path.relative_to(sessions_dir))
-        except (OSError, ValueError):
-            continue
+    seen_codex_uuids: set[str] = set()
+    for root_dir, key_prefix in scan_roots:
+        for path in _safe_rglob(root_dir, "*.jsonl"):
+            if not _is_safe_log_path(path):
+                continue
+            m_uuid = _CODEX_UUID_TAIL_RE.search(path.stem)
+            if m_uuid:
+                uid_low = m_uuid.group(1).lower()
+                if uid_low in seen_codex_uuids:
+                    continue
+                seen_codex_uuids.add(uid_low)
+            try:
+                st = path.stat()
+                rel = path.relative_to(root_dir).as_posix()
+            except (OSError, ValueError):
+                continue
 
-        stats["files_checked"] += 1
-        source_key = f"codex:{rel}"
-        active_keys.add(source_key)
-        if not need_sync(conn, source_key, st.st_mtime, st.st_size, force):
-            continue
+            stats["files_checked"] += 1
+            source_key = f"{key_prefix}{rel}"
+            active_keys.add(source_key)
+            if not need_sync(conn, source_key, st.st_mtime, st.st_size, force):
+                continue
 
-        conv_id = path.stem
-        cwd_label = "codex"
-        first_user_title = ""
-        raw_turns: list[tuple[str, str, str]] = []
-        fallback_ts = normalize_iso(st.st_mtime)
+            conv_id = path.stem
+            cwd_label = "codex"
+            first_user_title = ""
+            raw_turns: list[tuple[str, str, str]] = []
+            fallback_ts = normalize_iso(st.st_mtime)
 
-        try:
-            with path.open("r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
+            try:
+                with path.open("r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
 
-                    ev_type = str(obj.get("type") or "")
-                    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                        ev_type = str(obj.get("type") or "")
+                        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
 
-                    if ev_type == "session_meta":
-                        sid = payload.get("id") or payload.get("session_id")
-                        if isinstance(sid, str) and sid.strip():
-                            conv_id = sid.strip()
-                        cwd = payload.get("cwd")
-                        if isinstance(cwd, str) and cwd.strip():
-                            cwd_label = os.path.basename(cwd.rstrip("/\\")) or "codex"
-                        continue
+                        if ev_type == "session_meta":
+                            sid = payload.get("id") or payload.get("session_id")
+                            if isinstance(sid, str) and sid.strip():
+                                conv_id = sid.strip()
+                            cwd = payload.get("cwd")
+                            if isinstance(cwd, str) and cwd.strip():
+                                parts_cwd = [p for p in re.split(r"[/\\]+", cwd.strip()) if p]
+                                cwd_label = parts_cwd[-1] if parts_cwd else "codex"
+                            continue
 
-                    if ev_type in {"turn_context", "reasoning"} or ev_type in _TOOL_BLOCK_TYPES:
-                        continue
+                        if ev_type in {"turn_context", "reasoning"} or ev_type in _TOOL_BLOCK_TYPES:
+                            continue
 
-                    ptype = str(payload.get("type") or "")
-                    if ptype in {"reasoning"} or ptype in _TOOL_BLOCK_TYPES:
-                        continue
+                        ptype = str(payload.get("type") or "")
+                        if ptype in {"reasoning"} or ptype in _TOOL_BLOCK_TYPES:
+                            continue
 
-                    role = ""
-                    content: Any = None
-                    if ev_type == "event_msg":
-                        if ptype == "user_message":
-                            role = "user"
-                            content = payload.get("message", payload.get("content"))
-                        elif ptype == "agent_message":
-                            role = "assistant"
-                            content = payload.get("message", payload.get("content"))
-                        elif payload.get("role") in {"user", "assistant"}:
-                            role = str(payload["role"])
-                            content = payload.get("content", payload.get("message"))
-                    elif ev_type == "response_item":
-                        if ptype in {"message", ""} and payload.get("role") in {
-                            "user",
-                            "assistant",
-                        }:
-                            role = str(payload["role"])
-                            content = payload.get("content")
-                    elif obj.get("role") in {"user", "assistant"}:
-                        role = str(obj["role"])
-                        content = obj.get("content", obj.get("message"))
+                        role = ""
+                        content: Any = None
+                        if ev_type == "event_msg":
+                            if ptype == "user_message":
+                                role = "user"
+                                content = payload.get("message", payload.get("content"))
+                            elif ptype == "agent_message":
+                                role = "assistant"
+                                content = payload.get("message", payload.get("content"))
+                            elif payload.get("role") in {"user", "assistant"}:
+                                role = str(payload["role"])
+                                content = payload.get("content", payload.get("message"))
+                        elif ev_type == "response_item":
+                            if ptype in {"message", ""} and payload.get("role") in {
+                                "user",
+                                "assistant",
+                            }:
+                                role = str(payload["role"])
+                                content = payload.get("content")
+                        elif obj.get("role") in {"user", "assistant"}:
+                            role = str(obj["role"])
+                            content = obj.get("content", obj.get("message"))
 
-                    if role not in {"user", "assistant"}:
-                        continue
+                        if role not in {"user", "assistant"}:
+                            continue
 
-                    text, only_tool = extract_content_text(content)
-                    if only_tool or not text:
-                        continue
+                        text, only_tool = extract_content_text(content)
+                        if only_tool or not text:
+                            continue
 
-                    if raw_turns and raw_turns[-1][0] == role and raw_turns[-1][2] == text:
-                        continue
+                        if raw_turns and raw_turns[-1][0] == role and raw_turns[-1][2] == text:
+                            continue
 
-                    created = (
-                        normalize_iso(
-                            obj.get("timestamp")
-                            or payload.get("timestamp")
-                            or obj.get("created_at")
+                        created = (
+                            normalize_iso(
+                                obj.get("timestamp")
+                                or payload.get("timestamp")
+                                or obj.get("created_at")
+                            )
+                            or fallback_ts
                         )
-                        or fallback_ts
-                    )
 
-                    if role == "user" and not first_user_title:
-                        first_user_title = text.splitlines()[0][:50].strip()
+                        if role == "user" and not first_user_title:
+                            first_user_title = text.splitlines()[0][:50].strip()
 
-                    raw_turns.append((role, created, text))
-        except OSError:
-            active_keys.discard(source_key)
-            continue
+                        raw_turns.append((role, created, text))
+            except OSError:
+                if not path.exists():
+                    active_keys.discard(source_key)
+                continue
 
-        title = (
-            f"[{cwd_label}] {first_user_title}".strip() if first_user_title else f"[{cwd_label}]"
-        )
-        records = [
-            ("codex", conv_id, title, role, idx, created, text, source_key)
-            for idx, (role, created, text) in enumerate(raw_turns)
-        ]
+            title = (
+                f"[{cwd_label}] {first_user_title}".strip() if first_user_title else f"[{cwd_label}]"
+            )
+            records = [
+                ("codex", conv_id, title, role, idx, created, text, source_key)
+                for idx, (role, created, text) in enumerate(raw_turns)
+            ]
 
-        delete_by_source_key(conn, source_key)
-        stats["msgs_added"] += insert_messages(conn, records)
-        mark_synced(conn, source_key, st.st_mtime, st.st_size)
-        stats["files_updated"] += 1
+            delete_by_source_key(conn, source_key)
+            stats["msgs_added"] += insert_messages(conn, records)
+            mark_synced(conn, source_key, st.st_mtime, st.st_size)
+            stats["files_updated"] += 1
 
     prune_removed_keys(conn, "codex:", active_keys)
     return stats
@@ -962,9 +1315,13 @@ def sync_memory_docs(conn: sqlite3.Connection, force: bool = False) -> dict:
         try:
             text = path.read_text(encoding="utf-8", errors="ignore").strip()
         except OSError:
-            active_keys.discard(source_key)
+            if not path.exists():
+                active_keys.discard(source_key)
             continue
         if not text:
+            delete_by_source_key(conn, source_key)
+            mark_synced(conn, source_key, st.st_mtime, st.st_size)
+            stats["files_updated"] += 1
             continue
 
         title = conv_id
@@ -1005,115 +1362,134 @@ def sync_metabot(conn: sqlite3.Connection, force: bool = False) -> dict:
     ]
 
     stats = {"files_checked": 0, "files_updated": 0, "msgs_added": 0}
+    active_keys: set[str] = set()
 
+    sess_exists = os.path.exists(sessions_db)
     try:
-        sess_stat = os.stat(sessions_db) if os.path.exists(sessions_db) else None
+        sess_stat = os.stat(sessions_db) if sess_exists else None
     except OSError:
         sess_stat = None
+        if sess_exists:
+            active_keys.add("metabot:sessions.db")
 
     if sess_stat is not None:
         stats["files_checked"] += 1
         source_key = "metabot:sessions.db"
+        active_keys.add(source_key)
         if need_sync(conn, source_key, sess_stat.st_mtime, sess_stat.st_size, force):
             records = []
+            read_ok = False
             try:
-                ro = sqlite3.connect(f"file:{sessions_db}?mode=ro", uri=True, timeout=5.0)
-                sess_map = {}
-                for sid, bot_name, title in ro.execute("SELECT id, bot_name, title FROM sessions"):
-                    sess_map[sid] = (bot_name or "metabot", title or "")
-                for idx, (mid, sid, role, text, created_at) in enumerate(
-                    ro.execute(
-                        "SELECT id, session_id, role, text, created_at FROM session_messages ORDER BY id"
-                    )
-                ):
-                    bot_name, title = sess_map.get(sid, ("metabot", ""))
-                    full_title = f"[{bot_name}] {title}".strip()
-                    records.append(
-                        (
-                            "metabot",
-                            str(sid or idx),
-                            full_title,
-                            str(role or "user"),
-                            _safe_int(mid, idx),
-                            normalize_iso(created_at),
-                            str(text or ""),
-                            source_key,
+                with closing(_connect_ro_sqlite(sessions_db, timeout=5.0)) as ro:
+                    sess_map = {}
+                    for sid, bot_name, title in ro.execute("SELECT id, bot_name, title FROM sessions"):
+                        sess_map[sid] = (bot_name or "metabot", title or "")
+                    for idx, (mid, sid, role, text, created_at) in enumerate(
+                        ro.execute(
+                            "SELECT id, session_id, role, text, created_at FROM session_messages ORDER BY id"
                         )
-                    )
-                ro.close()
+                    ):
+                        bot_name, title = sess_map.get(sid, ("metabot", ""))
+                        full_title = f"[{bot_name}] {title}".strip()
+                        records.append(
+                            (
+                                "metabot",
+                                str(sid or idx),
+                                full_title,
+                                str(role or "user"),
+                                _safe_int(mid, idx),
+                                normalize_iso(created_at),
+                                str(text or ""),
+                                source_key,
+                            )
+                        )
+                read_ok = True
             except Exception:
-                pass
-            delete_by_source_key(conn, source_key)
-            stats["msgs_added"] += insert_messages(conn, records)
-            mark_synced(conn, source_key, sess_stat.st_mtime, sess_stat.st_size)
-            stats["files_updated"] += 1
+                read_ok = False
+            if read_ok:
+                delete_by_source_key(conn, source_key)
+                stats["msgs_added"] += insert_messages(conn, records)
+                mark_synced(conn, source_key, sess_stat.st_mtime, sess_stat.st_size)
+                stats["files_updated"] += 1
 
+    act_exists = os.path.exists(activity_db)
     try:
-        act_stat = os.stat(activity_db) if os.path.exists(activity_db) else None
+        act_stat = os.stat(activity_db) if act_exists else None
     except OSError:
         act_stat = None
+        if act_exists:
+            active_keys.add("metabot:activity.db")
 
     if act_stat is not None:
         stats["files_checked"] += 1
         source_key = "metabot:activity.db"
+        active_keys.add(source_key)
         if need_sync(conn, source_key, act_stat.st_mtime, act_stat.st_size, force):
             records = []
+            read_ok = False
             try:
-                ro = sqlite3.connect(f"file:{activity_db}?mode=ro", uri=True, timeout=5.0)
-                cols = [r[1] for r in ro.execute("PRAGMA table_info(activity_events)")]
-                if cols:
-                    text_col = (
-                        "summary"
-                        if "summary" in cols
-                        else (
-                            "message"
-                            if "message" in cols
-                            else ("prompt" if "prompt" in cols else cols[-1])
-                        )
-                    )
-                    time_col = (
-                        "created_at"
-                        if "created_at" in cols
-                        else ("timestamp" if "timestamp" in cols else None)
-                    )
-                    sel = (
-                        f"SELECT id, type, bot_name, chat_id, {text_col}"
-                        + (f", {time_col}" if time_col else ", ''")
-                        + " FROM activity_events"
-                    )
-                    for idx, row in enumerate(ro.execute(sel)):
-                        eid, etype, bot_name, chat_id, txt, ts = row
-                        if not txt or not str(txt).strip():
-                            continue
-                        title = f"[{bot_name}] {etype}"
-                        records.append(
-                            (
-                                "metabot",
-                                str(chat_id or eid),
-                                title,
-                                "event",
-                                idx,
-                                normalize_iso(ts),
-                                str(txt),
-                                source_key,
+                with closing(_connect_ro_sqlite(activity_db, timeout=5.0)) as ro:
+                    cols = [r[1] for r in ro.execute("PRAGMA table_info(activity_events)")]
+                    if cols:
+                        text_col = (
+                            "summary"
+                            if "summary" in cols
+                            else (
+                                "message"
+                                if "message" in cols
+                                else ("prompt" if "prompt" in cols else cols[-1])
                             )
                         )
-                ro.close()
+                        time_col = (
+                            "created_at"
+                            if "created_at" in cols
+                            else ("timestamp" if "timestamp" in cols else None)
+                        )
+                        sel = (
+                            f"SELECT id, type, bot_name, chat_id, {text_col}"
+                            + (f", {time_col}" if time_col else ", ''")
+                            + " FROM activity_events"
+                        )
+                        for idx, row in enumerate(ro.execute(sel)):
+                            eid, etype, bot_name, chat_id, txt, ts = row
+                            if not txt or not str(txt).strip():
+                                continue
+                            title = f"[{bot_name}] {etype}"
+                            records.append(
+                                (
+                                    "metabot",
+                                    str(chat_id or eid),
+                                    title,
+                                    "event",
+                                    idx,
+                                    normalize_iso(ts),
+                                    str(txt),
+                                    source_key,
+                                )
+                            )
+                read_ok = True
             except Exception:
-                pass
-            delete_by_source_key(conn, source_key)
-            stats["msgs_added"] += insert_messages(conn, records)
-            mark_synced(conn, source_key, act_stat.st_mtime, act_stat.st_size)
-            stats["files_updated"] += 1
+                read_ok = False
+            if read_ok:
+                delete_by_source_key(conn, source_key)
+                stats["msgs_added"] += insert_messages(conn, records)
+                mark_synced(conn, source_key, act_stat.st_mtime, act_stat.st_size)
+                stats["files_updated"] += 1
 
     for jpath in extra_jsonl:
-        try:
-            st = os.stat(jpath)
-        except OSError:
-            continue
-        stats["files_checked"] += 1
         fname = os.path.basename(jpath)
         source_key = f"metabot:{fname}"
+        j_exists = os.path.exists(jpath)
+        try:
+            st = os.stat(jpath) if j_exists else None
+        except OSError:
+            if j_exists:
+                active_keys.add(source_key)
+            continue
+        if st is None:
+            continue
+        stats["files_checked"] += 1
+        active_keys.add(source_key)
         if not need_sync(conn, source_key, st.st_mtime, st.st_size, force):
             continue
         records = []
@@ -1153,6 +1529,7 @@ def sync_metabot(conn: sqlite3.Connection, force: bool = False) -> dict:
         mark_synced(conn, source_key, st.st_mtime, st.st_size)
         stats["files_updated"] += 1
 
+    prune_removed_keys(conn, "metabot:", active_keys)
     return stats
 
 
@@ -1160,8 +1537,12 @@ def sync_claude_export(conn: sqlite3.Connection, force: bool = False) -> dict:
     export_json = os.environ.get("CHAT_RECALL_CLAUDE_EXPORT_JSON", "").strip()
     stats = {"files_checked": 0, "files_updated": 0, "msgs_added": 0}
     if not export_json:
+        prune_removed_keys(conn, "claude_export:", set())
         return stats
     export_path = os.path.expanduser(export_json)
+    if not os.path.exists(export_path):
+        prune_removed_keys(conn, "claude_export:", set())
+        return stats
     try:
         st = os.stat(export_path)
     except OSError:
@@ -1173,9 +1554,11 @@ def sync_claude_export(conn: sqlite3.Connection, force: bool = False) -> dict:
         return stats
 
     records = []
+    read_ok = False
     try:
         with open(export_path, "r", encoding="utf-8", errors="ignore") as f:
             convs = json.load(f)
+        read_ok = True
         if isinstance(convs, list):
             for conv in convs:
                 if not isinstance(conv, dict):
@@ -1208,12 +1591,13 @@ def sync_claude_export(conn: sqlite3.Connection, force: bool = False) -> dict:
                         ("claude_export", cid, title, role, idx, created, txt, source_key)
                     )
     except Exception:
-        pass
+        read_ok = False
 
-    delete_by_source_key(conn, source_key)
-    stats["msgs_added"] += insert_messages(conn, records)
-    mark_synced(conn, source_key, st.st_mtime, st.st_size)
-    stats["files_updated"] += 1
+    if read_ok:
+        delete_by_source_key(conn, source_key)
+        stats["msgs_added"] += insert_messages(conn, records)
+        mark_synced(conn, source_key, st.st_mtime, st.st_size)
+        stats["files_updated"] += 1
     return stats
 
 
@@ -1222,8 +1606,12 @@ def sync_palimpsest_jsonl(conn: sqlite3.Connection, force: bool = False) -> dict
     jsonl_env = os.environ.get("CHAT_RECALL_PALIMPSEST_JSONL", "").strip()
     stats = {"files_checked": 0, "files_updated": 0, "msgs_added": 0}
     if not jsonl_env:
+        prune_removed_keys(conn, "palimpsest_jsonl:", set())
         return stats
     jsonl_path = os.path.expanduser(jsonl_env)
+    if not os.path.exists(jsonl_path):
+        prune_removed_keys(conn, "palimpsest_jsonl:", set())
+        return stats
     try:
         st = os.stat(jsonl_path)
     except OSError:
@@ -1231,6 +1619,7 @@ def sync_palimpsest_jsonl(conn: sqlite3.Connection, force: bool = False) -> dict
 
     stats["files_checked"] += 1
     source_key = f"palimpsest_jsonl:{os.path.basename(jsonl_path)}"
+    prune_removed_keys(conn, "palimpsest_jsonl:", {source_key})
     if not need_sync(conn, source_key, st.st_mtime, st.st_size, force):
         return stats
 
@@ -1296,8 +1685,9 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
     source_key = "palimpsest_pg:cursor"
     last_max_id = 0
     if force:
-        delete_by_source_key(conn, "palimpsest_pg")
-        conn.execute("DELETE FROM sync_state WHERE source_key = ?", (source_key,))
+        with _write_tx(conn):
+            delete_by_source_key(conn, "palimpsest_pg")
+            conn.execute("DELETE FROM sync_state WHERE source_key = ?", (source_key,))
     else:
         row = conn.execute(
             "SELECT size FROM sync_state WHERE source_key = ?", (source_key,)
@@ -1327,6 +1717,9 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
         ORDER BY m.id ASC
     """
     try:
+        popen_kw: dict[str, Any] = {}
+        if sys.platform == "win32":
+            popen_kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
         proc = subprocess.Popen(
             [psql_bin, dsn, "-Atq"],
             stdin=subprocess.PIPE,
@@ -1335,19 +1728,24 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
             text=True,
             encoding="utf-8",
             errors="ignore",
+            **popen_kw,
         )
-        assert proc.stdin is not None
-        proc.stdin.write(sql.strip() + ";\n")
-        proc.stdin.close()
+        out_text, err = proc.communicate(input=sql.strip() + ";\n", timeout=120)
     except Exception as exc:
+        try:
+            proc.kill()  # type: ignore[possibly-undefined]
+        except Exception:
+            pass
         stats["skipped"] = f"psql_exec_failed:{exc}"
         return stats
 
-    batch: list[tuple] = []
+    if proc.returncode != 0:
+        stats["skipped"] = f"psql_rc_{proc.returncode}:{(err or '').strip()[:200]}"
+        return stats
+
+    parsed_records: list[tuple] = []
     max_id = last_max_id
-    total_added = 0
-    assert proc.stdout is not None
-    for line in proc.stdout:
+    for line in (out_text or "").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -1371,25 +1769,514 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
         raw_path = str(obj.get("path") or "")
         path_tail = os.path.basename(os.path.dirname(raw_path)) if raw_path else ""
         title = f"[{src_name}/{path_tail}]" if path_tail else f"[{src_name}]"
-        batch.append(("palimpsest", conv, title, role, mid, ts, txt, "palimpsest_pg"))
-        if len(batch) >= 2000:
-            total_added += insert_messages(conn, batch)
-            batch.clear()
+        parsed_records.append(("palimpsest", conv, title, role, mid, ts, txt, "palimpsest_pg"))
 
-    if batch:
-        total_added += insert_messages(conn, batch)
-        batch.clear()
-
-    err = proc.stderr.read() if proc.stderr else ""
-    proc.wait(timeout=30)
-    if proc.returncode != 0:
-        stats["skipped"] = f"psql_rc_{proc.returncode}:{(err or '').strip()[:200]}"
-        return stats
-
-    if max_id > last_max_id:
-        mark_synced(conn, source_key, time.time(), max_id)
+    with _write_tx(conn):
+        total_added = insert_messages(conn, parsed_records)
+        if max_id > last_max_id:
+            mark_synced(conn, source_key, time.time(), max_id)
     stats["synced_rows"] = total_added
     stats["max_id"] = max_id
+    return stats
+
+
+def _load_symhost_edge_cfg() -> dict[str, str]:
+    cfg_path = Path.home() / ".config" / "symhost" / "edge.json"
+    try:
+        if cfg_path.is_file():
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if isinstance(v, (str, int, float))}
+    except Exception:
+        pass
+    return {}
+
+
+def _resolve_recall_host_id(explicit_host_id: str = "") -> str:
+    cfg = _load_symhost_edge_cfg()
+    raw = (
+        explicit_host_id
+        or os.environ.get("CHAT_RECALL_HOST_ID", "")
+        or os.environ.get("SYMHOST_HOST_ID", "")
+        or cfg.get("host_id", "")
+    ).strip()
+    if not raw:
+        import socket as _sock
+
+        try:
+            raw = _sock.gethostname().split(".")[0]
+        except OSError:
+            raw = "local"
+    clean = re.sub(r"[^A-Za-z0-9._-]", "-", raw).strip("-").lower()
+    return clean[:48] or "local"
+
+
+def _hub_http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    token: str = "",
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body_bytes: bytes | None = None
+    if payload is not None:
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=body_bytes, method=method, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _hub_wire_key(sk: str) -> str:
+    if len(sk) <= 200:
+        return sk
+    digest = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:16]
+    return f"{sk[:150]}~{digest}"
+
+
+def _split_rows_into_hub_parts(msg_rows: list[tuple], max_msgs: int = 250, max_bytes: int = 1_200_000) -> list[list[tuple]]:
+    parts: list[list[tuple]] = []
+    cur: list[tuple] = []
+    cur_bytes = 0
+    for row in msg_rows:
+        est = len(str(row[6] or "")[:16000].encode("utf-8")) + len(str(row[2] or "").encode("utf-8")) + 128
+        if cur and (len(cur) >= max_msgs or cur_bytes + est > max_bytes):
+            parts.append(cur)
+            cur = []
+            cur_bytes = 0
+        cur.append(row)
+        cur_bytes += est
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def sync_nas_hub(
+    conn: sqlite3.Connection,
+    force: bool = False,
+    *,
+    hub_url: str = "",
+    host_id: str = "",
+    hub_token: str = "",
+) -> dict[str, Any]:
+    """
+    可选：当配置 CHAT_RECALL_HUB_URL（或 ~/.config/symhost/edge.json）时，
+    通过纯标准库 HTTP 与局域网 NAS Hub 双向增量同步纯净记忆（PC ⇄ NAS ⇄ Mac），零 psql 依赖。
+    网络 I/O 全程在 SQLite 写事务之外执行，仅用毫秒级 BEGIN IMMEDIATE 短事务提交游标与批次。
+    """
+    edge_cfg = _load_symhost_edge_cfg()
+    if hub_url:
+        raw_hub = hub_url
+    elif "CHAT_RECALL_HUB_URL" in os.environ:
+        raw_hub = os.environ.get("CHAT_RECALL_HUB_URL", "")
+    elif "SYMHOST_HUB_URL" in os.environ:
+        raw_hub = os.environ.get("SYMHOST_HUB_URL", "")
+    else:
+        raw_hub = edge_cfg.get("hub_url", "")
+    resolved_hub = raw_hub.strip().rstrip("/")
+    stats: dict[str, Any] = {
+        "pushed_bundles": 0,
+        "pulled_bundles": 0,
+        "pulled_messages": 0,
+        "skipped": None,
+    }
+    if not resolved_hub:
+        stats["skipped"] = "not_configured"
+        return stats
+
+    token = (
+        hub_token
+        or os.environ.get("CHAT_RECALL_HUB_TOKEN", "")
+        or os.environ.get("AITOWN_EDGE_TOKEN", "")
+        or os.environ.get("SYMHOST_EDGE_TOKEN", "")
+        or edge_cfg.get("token", "")
+    ).strip()
+    resolved_host = _resolve_recall_host_id(host_id)
+    cursor_key = f"nas_hub_cursor:{resolved_hub}"
+    epoch_key = f"nas_hub_epoch:{resolved_hub}"
+    host_meta_key = f"nas_hub_host:{resolved_hub}"
+
+    def _reset_hub_local_state(new_epoch: str = "") -> None:
+        with _write_tx(conn):
+            conn.execute("DELETE FROM hub_push_state WHERE hub_url = ?", (resolved_hub,))
+            existing_remote = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT source_key FROM messages WHERE source_key LIKE 'nas_hub:%'"
+                ).fetchall()
+            ]
+            for r_sk in existing_remote:
+                delete_by_source_key(conn, r_sk)
+            mark_synced(conn, cursor_key, time.time(), 0)
+            if new_epoch:
+                conn.execute(
+                    """
+                    INSERT INTO sync_state(source_key, mtime, size, updated_at)
+                    VALUES (?, ?, 0, ?)
+                    ON CONFLICT(source_key) DO UPDATE SET updated_at=excluded.updated_at
+                    """,
+                    (epoch_key, time.time(), new_epoch),
+                )
+
+    # Detect host_id changes so historical bundles are re-pushed under the active host_id
+    prev_host_row = conn.execute(
+        "SELECT updated_at FROM sync_state WHERE source_key = ?", (host_meta_key,)
+    ).fetchone()
+    if prev_host_row and prev_host_row[0] and prev_host_row[0] != resolved_host:
+        with _write_tx(conn):
+            conn.execute("DELETE FROM hub_push_state WHERE hub_url = ?", (resolved_hub,))
+            # Clean any self-echoed nas_hub:<current_host>:* rows
+            self_echo_rows = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT source_key FROM messages WHERE source_key LIKE ?",
+                    (f"nas_hub:{resolved_host}:%",),
+                ).fetchall()
+            ]
+            for s_sk in self_echo_rows:
+                delete_by_source_key(conn, s_sk)
+    if not prev_host_row or prev_host_row[0] != resolved_host:
+        with _write_tx(conn):
+            conn.execute(
+                """
+                INSERT INTO sync_state(source_key, mtime, size, updated_at)
+                VALUES (?, ?, 0, ?)
+                ON CONFLICT(source_key) DO UPDATE SET mtime=excluded.mtime, updated_at=excluded.updated_at
+                """,
+                (host_meta_key, time.time(), resolved_host),
+            )
+
+    # Probe NAS Hub epoch & max_seq BEFORE resetting or pushing so offline `--force` never wipes cached peer
+    # memories and a recreated/reset NAS recall_hub.db invalidates hub_push_state in the SAME cycle!
+    cur_row = conn.execute("SELECT size FROM sync_state WHERE source_key = ?", (cursor_key,)).fetchone()
+    since_seq = _safe_int(cur_row[0], 0) if cur_row else 0
+    ep_row = conn.execute("SELECT updated_at FROM sync_state WHERE source_key = ?", (epoch_key,)).fetchone()
+    known_epoch = str(ep_row[0]) if ep_row and ep_row[0] else ""
+    try:
+        probe_qs = urllib.parse.urlencode({"since_seq": since_seq, "exclude_host": resolved_host, "limit": 1})
+        probe_res = _hub_http_json(
+            f"{resolved_hub}/api/hub/recall/pull?{probe_qs}",
+            method="GET",
+            token=token,
+            timeout=15.0,
+        )
+        remote_epoch = str(probe_res.get("hub_epoch") or "").strip()
+        remote_max = _safe_int(probe_res.get("max_seq"), 0)
+        epoch_mismatch = bool(known_epoch and remote_epoch and remote_epoch != known_epoch)
+        seq_rewound = bool(since_seq > 0 and remote_max < since_seq)
+        has_pushed_before = (
+            conn.execute("SELECT 1 FROM hub_push_state WHERE hub_url = ? LIMIT 1", (resolved_hub,)).fetchone()
+            is not None
+        )
+        empty_hub_reset = bool(has_pushed_before and remote_max == 0 and (not known_epoch or known_epoch != remote_epoch))
+        if force or epoch_mismatch or seq_rewound or empty_hub_reset:
+            _reset_hub_local_state(remote_epoch)
+            since_seq = 0
+            known_epoch = remote_epoch
+        elif remote_epoch and remote_epoch != known_epoch:
+            with _write_tx(conn):
+                conn.execute(
+                    """
+                    INSERT INTO sync_state(source_key, mtime, size, updated_at)
+                    VALUES (?, ?, 0, ?)
+                    ON CONFLICT(source_key) DO UPDATE SET mtime=excluded.mtime, updated_at=excluded.updated_at
+                    """,
+                    (epoch_key, time.time(), remote_epoch),
+                )
+            known_epoch = remote_epoch
+    except Exception as exc:
+        stats["pull_error"] = str(exc)[:240]
+        stats["error"] = stats["pull_error"]
+        return stats
+
+    # 1. Push local new/changed conversation bundles (excluding remote nas_hub:*, schema meta & sync cursors)
+    changed_rows = conn.execute(
+        """
+        SELECT s.source_key, s.mtime, s.size
+        FROM sync_state s
+        LEFT JOIN hub_push_state p
+          ON p.hub_url = ? AND p.source_key = s.source_key
+        WHERE s.source_key NOT LIKE 'nas_hub:%'
+          AND s.source_key NOT LIKE 'nas_hub_%'
+          AND s.source_key NOT LIKE '__schema:%'
+          AND s.source_key NOT LIKE 'palimpsest_%'
+          AND (p.source_key IS NULL OR p.size < 0 OR abs(p.mtime - s.mtime) > 1e-6 OR p.size != s.size)
+        ORDER BY s.updated_at ASC
+        """,
+        (resolved_hub,),
+    ).fetchall()
+
+    removed_rows = conn.execute(
+        """
+        SELECT p.source_key
+        FROM hub_push_state p
+        LEFT JOIN sync_state s ON s.source_key = p.source_key
+        WHERE p.hub_url = ?
+          AND (s.source_key IS NULL OR p.source_key LIKE 'nas_hub_%' OR p.source_key LIKE '__schema:%')
+        """,
+        (resolved_hub,),
+    ).fetchall()
+    deleted_keys = [
+        str(r[0])
+        for r in removed_rows
+        if not str(r[0]).startswith(("nas_hub_", "__schema:"))
+    ]
+    stale_meta_keys = [
+        str(r[0])
+        for r in removed_rows
+        if str(r[0]).startswith(("nas_hub_", "__schema:"))
+    ]
+    if stale_meta_keys:
+        with _write_tx(conn):
+            for sck in stale_meta_keys:
+                conn.execute(
+                    "DELETE FROM hub_push_state WHERE hub_url = ? AND source_key = ?",
+                    (resolved_hub, sck),
+                )
+
+    try:
+        for i in range(0, len(deleted_keys), 200):
+            dk_chunk = deleted_keys[i : i + 200]
+            _hub_http_json(
+                f"{resolved_hub}/api/hub/recall/push",
+                method="POST",
+                payload={"host_id": resolved_host, "bundles": [], "deleted_keys": [_hub_wire_key(k) for k in dk_chunk]},
+                token=token,
+            )
+            with _write_tx(conn):
+                for dk in dk_chunk:
+                    conn.execute(
+                        "DELETE FROM hub_push_state WHERE hub_url = ? AND source_key = ?",
+                        (resolved_hub, dk),
+                    )
+
+        batch_bundles: list[dict[str, Any]] = []
+        batch_completed_meta: list[tuple[str, float, int]] = []
+        empty_tombstones: list[tuple[str, float, int]] = []
+        batch_bytes = 0
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def _flush_push() -> None:
+            nonlocal batch_bytes
+            if not batch_bundles and not empty_tombstones:
+                return
+            to_send = list(batch_bundles)
+            meta_to_mark = list(batch_completed_meta)
+            empty_to_mark = list(empty_tombstones)
+            wire_del = [_hub_wire_key(x[0]) for x in empty_to_mark]
+            _hub_http_json(
+                f"{resolved_hub}/api/hub/recall/push",
+                method="POST",
+                payload={"host_id": resolved_host, "bundles": to_send, "deleted_keys": wire_del},
+                token=token,
+                timeout=25.0,
+            )
+            with _write_tx(conn):
+                for sk_m, mt_m, sz_m in meta_to_mark + empty_to_mark:
+                    conn.execute(
+                        """
+                        INSERT INTO hub_push_state(hub_url, source_key, mtime, size, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(hub_url, source_key) DO UPDATE SET
+                            mtime=excluded.mtime, size=excluded.size, updated_at=excluded.updated_at
+                        """,
+                        (resolved_hub, sk_m, mt_m, sz_m, now_str),
+                    )
+            stats["pushed_bundles"] += len(to_send)
+            batch_bundles.clear()
+            batch_completed_meta.clear()
+            empty_tombstones.clear()
+            batch_bytes = 0
+
+        for sk, mt, sz in changed_rows:
+            msg_rows = conn.execute(
+                """
+                SELECT source, conv_id, title, role, step_index, created_at, content
+                FROM messages
+                WHERE source_key = ?
+                ORDER BY id ASC
+                """,
+                (sk,),
+            ).fetchall()
+            if not msg_rows:
+                empty_tombstones.append((sk, float(mt), int(sz)))
+                if len(empty_tombstones) >= 100:
+                    _flush_push()
+                continue
+
+            first = msg_rows[0]
+            wire_base = _hub_wire_key(sk)
+            parts = _split_rows_into_hub_parts(msg_rows)
+            if len(parts) > 1:
+                # Pre-register inflight multi-part marker (size = -1) so if a later chunk fails and the source
+                # file is subsequently deleted locally, deleted_keys will clean up uploaded #part0..#partK orphans!
+                with _write_tx(conn):
+                    conn.execute(
+                        """
+                        INSERT INTO hub_push_state(hub_url, source_key, mtime, size, updated_at)
+                        VALUES (?, ?, -1.0, -1, ?)
+                        ON CONFLICT(hub_url, source_key) DO UPDATE SET mtime=-1.0, size=-1, updated_at=excluded.updated_at
+                        """,
+                        (resolved_hub, sk, now_str),
+                    )
+
+            for p_idx, part_rows in enumerate(parts):
+                part_sk = wire_base if p_idx == 0 else f"{wire_base}#part{p_idx}"
+                p_first = part_rows[0]
+                distinct_cids = {r[1] for r in part_rows}
+                distinct_titles = {r[2] for r in part_rows}
+                if len(distinct_cids) == 1 and len(distinct_titles) <= 1:
+                    encoded_msgs = [
+                        [r[3], _safe_int(r[4], 0), str(r[5] or ""), str(r[6] or "")[:16000]]
+                        for r in part_rows
+                    ]
+                else:
+                    # Preserve per-row conv_id & exact title (including intentional "")
+                    encoded_msgs = [
+                        [
+                            r[3],
+                            _safe_int(r[4], 0),
+                            str(r[5] or ""),
+                            str(r[6] or "")[:16000],
+                            str(r[1] or ""),
+                            "" if r[2] is None else str(r[2]),
+                        ]
+                        for r in part_rows
+                    ]
+                bundle: dict[str, Any] = {
+                    "source_key": part_sk,
+                    "source": p_first[0] or first[0],
+                    "conv_id": p_first[1],
+                    "title": p_first[2],
+                    "messages": encoded_msgs,
+                }
+                if p_idx == len(parts) - 1:
+                    bundle["total_parts"] = len(parts)
+                    bundle["base_source_key"] = wire_base
+                utf8_bytes = len(json.dumps(bundle, ensure_ascii=False).encode("utf-8"))
+                if batch_bundles and (len(batch_bundles) >= 30 or batch_bytes + utf8_bytes > 1_800_000):
+                    _flush_push()
+                batch_bundles.append(bundle)
+                batch_bytes += utf8_bytes
+                if p_idx == len(parts) - 1:
+                    batch_completed_meta.append((sk, float(mt), int(sz)))
+                    if len(parts) > 1:
+                        _flush_push()
+
+        _flush_push()
+    except Exception as exc:
+        stats["push_error"] = str(exc)[:240]
+
+    # 2. Pull incremental bundles pushed by OTHER hosts (isolated from push errors)
+    try:
+        cur_row = conn.execute(
+            "SELECT size FROM sync_state WHERE source_key = ?", (cursor_key,)
+        ).fetchone()
+        since_seq = _safe_int(cur_row[0], 0) if cur_row else 0
+
+        did_reset_cursor = False
+        while True:
+            qs = urllib.parse.urlencode(
+                {"since_seq": since_seq, "exclude_host": resolved_host, "limit": 80}
+            )
+            pull_res = _hub_http_json(
+                f"{resolved_hub}/api/hub/recall/pull?{qs}",
+                method="GET",
+                token=token,
+                timeout=20.0,
+            )
+            remote_max = _safe_int(pull_res.get("max_seq"), 0)
+            remote_epoch_pull = str(pull_res.get("hub_epoch") or "").strip()
+            if (
+                (since_seq > 0 and remote_max < since_seq)
+                or (known_epoch and remote_epoch_pull and remote_epoch_pull != known_epoch)
+            ) and not did_reset_cursor:
+                did_reset_cursor = True
+                since_seq = 0
+                known_epoch = remote_epoch_pull
+                _reset_hub_local_state(remote_epoch_pull)
+                continue
+            items = pull_res.get("bundles") or []
+            if not isinstance(items, list) or not items:
+                new_max = _safe_int(pull_res.get("max_seq"), since_seq)
+                if new_max > since_seq:
+                    with _write_tx(conn):
+                        mark_synced(conn, cursor_key, time.time(), new_max)
+                break
+
+            max_seen_seq = since_seq
+            with _write_tx(conn):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    b_seq = _safe_int(item.get("hub_seq"), 0)
+                    if b_seq > max_seen_seq:
+                        max_seen_seq = b_seq
+                    r_host = str(item.get("host_id") or "remote").strip()
+                    if not r_host or r_host == resolved_host:
+                        continue
+                    r_sk = str(item.get("source_key") or "").strip()
+                    if not r_sk:
+                        continue
+                    local_sk = f"nas_hub:{r_host}:{r_sk}"
+                    delete_by_source_key(conn, local_sk)
+                    if item.get("deleted"):
+                        continue
+                    orig_src = str(item.get("source") or "antigravity")
+                    default_cid = str(item.get("conv_id") or r_sk)
+                    default_title = str(item.get("title") or "")
+                    prefix = f"[{r_host}] "
+                    raw_msgs = item.get("messages") or []
+                    recs: list[tuple] = []
+                    for idx_m, m_entry in enumerate(raw_msgs):
+                        if not isinstance(m_entry, (list, tuple)) or len(m_entry) < 4:
+                            continue
+                        role_m, step_m, ts_m, txt_m = m_entry[0], m_entry[1], m_entry[2], m_entry[3]
+                        row_cid = str(m_entry[4] or default_cid) if len(m_entry) >= 6 else default_cid
+                        row_raw_title = (
+                            str(m_entry[5])
+                            if len(m_entry) >= 6 and m_entry[5] is not None
+                            else default_title
+                        )
+                        tagged_title = (
+                            row_raw_title
+                            if row_raw_title.startswith(prefix)
+                            else (f"{prefix}{row_raw_title}".strip() if row_raw_title else f"[{r_host}]")
+                        )
+                        if isinstance(txt_m, str) and txt_m.strip():
+                            recs.append(
+                                (
+                                    orig_src,
+                                    row_cid,
+                                    tagged_title,
+                                    str(role_m or "user"),
+                                    _safe_int(step_m, idx_m),
+                                    str(ts_m or ""),
+                                    txt_m.strip(),
+                                    local_sk,
+                                )
+                            )
+                    added_n = insert_messages(conn, recs)
+                    stats["pulled_bundles"] += 1
+                    stats["pulled_messages"] += added_n
+
+                if max_seen_seq > since_seq:
+                    since_seq = max_seen_seq
+                    mark_synced(conn, cursor_key, time.time(), since_seq)
+            if not pull_res.get("has_more"):
+                break
+    except Exception as exc:
+        stats["pull_error"] = str(exc)[:240]
+        stats.setdefault("error", stats["pull_error"])
+
+    if "push_error" in stats and "error" not in stats:
+        stats["error"] = stats["push_error"]
     return stats
 
 
@@ -1398,44 +2285,68 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def run_sync(db_path: str, force: bool = False, quiet: bool = False, agent_mode: bool = False) -> dict:
+def run_sync(
+    db_path: str,
+    force: bool = False,
+    quiet: bool = False,
+    agent_mode: bool = False,
+    *,
+    hub_url: str = "",
+    host_id: str = "",
+    hub_token: str = "",
+) -> dict:
     t0 = time.perf_counter()
-    conn = init_db(db_path)
     summary: dict[str, Any] = {}
-    with conn:
-        summary["antigravity"] = sync_antigravity(conn, force=force)
-        summary["claude_code"] = sync_claude_code(conn, force=force)
-        summary["codex"] = sync_codex(conn, force=force)
-        summary["memory_md"] = sync_memory_docs(conn, force=force)
-        metabot_res = sync_metabot(conn, force=force)
-        if metabot_res["files_checked"] > 0:
-            summary["metabot"] = metabot_res
-        export_res = sync_claude_export(conn, force=force)
-        if export_res["files_checked"] > 0:
-            summary["claude_export"] = export_res
-        pl_jsonl_res = sync_palimpsest_jsonl(conn, force=force)
-        if pl_jsonl_res["files_checked"] > 0:
-            summary["palimpsest_jsonl"] = pl_jsonl_res
-        pl_pg_res = sync_palimpsest_pg(conn, force=force)
-        if pl_pg_res.get("skipped") != "not_configured":
-            summary["palimpsest_pg"] = pl_pg_res
+    with _acquire_db_sync_lock(db_path):
+        conn = init_db(db_path)
+        try:
+            with _write_tx(conn):
+                summary["antigravity"] = sync_antigravity(conn, force=force)
+                summary["claude_code"] = sync_claude_code(conn, force=force)
+                summary["codex"] = sync_codex(conn, force=force)
+                summary["memory_md"] = sync_memory_docs(conn, force=force)
+                metabot_res = sync_metabot(conn, force=force)
+                if metabot_res["files_checked"] > 0:
+                    summary["metabot"] = metabot_res
+                export_res = sync_claude_export(conn, force=force)
+                if export_res["files_checked"] > 0:
+                    summary["claude_export"] = export_res
+                pl_jsonl_res = sync_palimpsest_jsonl(conn, force=force)
+                if pl_jsonl_res["files_checked"] > 0:
+                    summary["palimpsest_jsonl"] = pl_jsonl_res
 
-    total_rows = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
-    total_convs = conn.execute(
-        "SELECT count(DISTINCT source || ':' || conv_id) FROM messages"
-    ).fetchone()[0]
+            # Network/subprocess syncs run outside bulk write transaction so SQLite write lock is never held across I/O
+            pl_pg_res = sync_palimpsest_pg(conn, force=force)
+            if pl_pg_res.get("skipped") != "not_configured":
+                summary["palimpsest_pg"] = pl_pg_res
+
+            hub_res = sync_nas_hub(
+                conn,
+                force=force,
+                hub_url=hub_url,
+                host_id=host_id,
+                hub_token=hub_token,
+            )
+            if hub_res.get("skipped") != "not_configured":
+                summary["nas_hub"] = hub_res
+
+            total_rows = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+            total_convs = conn.execute(
+                "SELECT count(DISTINCT source || ':' || conv_id) FROM messages"
+            ).fetchone()[0]
+        finally:
+            conn.close()
     elapsed_ms = (time.perf_counter() - t0) * 1000
-    conn.close()
     summary["db_path"] = db_path
     summary["total_messages"] = total_rows
     summary["total_conversations"] = total_convs
     summary["elapsed_ms"] = round(elapsed_ms, 1)
     if not quiet:
-        is_human_tty = sys.stdout.isatty() and not agent_mode
+        is_human_tty = _is_tty(sys.stdout) and not agent_mode
         if total_rows == 0 and is_human_tty:
-            print(EMPTY_DB_HUMAN_GUIDE)
+            _safe_out(EMPTY_DB_HUMAN_GUIDE)
         else:
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            _safe_out(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary
 
 
@@ -1487,55 +2398,99 @@ def run_search(
     auto_sync: bool = False,
     agent_mode: bool = False,
 ) -> list[dict[str, Any]]:
-    if auto_sync or not os.path.exists(db_path):
+    db_parent = os.path.dirname(os.path.abspath(db_path)) or "."
+    if not os.path.exists(db_path):
+        if os.access(db_parent, os.W_OK):
+            run_sync(db_path, force=False, quiet=True)
+        else:
+            if as_json:
+                _safe_out(json.dumps({"query": query, "elapsed_ms": 0.0, "hits": 0, "results": []}, ensure_ascii=False, indent=2))
+            return []
+    elif auto_sync and os.access(db_parent, os.W_OK):
         run_sync(db_path, force=False, quiet=True)
 
     fts_expr, exact_terms = build_fts_query(query)
-    if not fts_expr:
-        print("查询词为空", file=sys.stderr)
-        sys.exit(1)
-
-    is_agent = bool(agent_mode or not sys.stdout.isatty())
-    t0 = time.perf_counter()
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
-    total_in_db = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
-    if total_in_db == 0 and not as_json and not is_agent:
-        conn.close()
-        print(EMPTY_DB_HUMAN_GUIDE)
+    if not exact_terms:
+        if as_json:
+            _safe_out(json.dumps({"query": query, "elapsed_ms": 0.0, "hits": 0, "results": []}, ensure_ascii=False, indent=2))
+        else:
+            _safe_out("查询词为空", err=True)
         return []
 
-    where = ["messages_fts MATCH ?"]
-    params: list[Any] = [fts_expr]
+    is_agent = bool(agent_mode or not _is_tty(sys.stdout))
+    t0 = time.perf_counter()
+    conn = _connect_ro_sqlite(db_path, timeout=10.0)
+    try:
+        total_in_db = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+        if total_in_db == 0 and not as_json and not is_agent:
+            print(EMPTY_DB_HUMAN_GUIDE)
+            return []
 
-    if source:
-        sources = _normalize_source_filters(source)
-        where.append(f"m.source IN ({','.join('?' for _ in sources)})")
-        params.extend(sources)
-    elif not include_memory:
-        where.append("m.source NOT IN ('memory_md', 'memory')")
+        where: list[str] = []
+        params: list[Any] = []
+        if fts_expr:
+            where.append("messages_fts MATCH ?")
+            params.append(fts_expr)
+            for et in exact_terms:
+                if any((not ch.isalnum() and not _CJK_RE.match(ch)) for ch in et):
+                    esc_et = et.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    where.append("(m.title LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\')")
+                    params.extend([f"%{esc_et}%", f"%{esc_et}%"])
+        else:
+            for et in exact_terms:
+                esc_et = et.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                where.append("(m.title LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\')")
+                params.extend([f"%{esc_et}%", f"%{esc_et}%"])
 
-    if role:
-        where.append("m.role = ?")
-        params.append(role)
+        if source:
+            sources = _normalize_source_filters(source)
+            non_hub = [s for s in sources if s != "nas_hub"]
+            if "nas_hub" in sources and non_hub:
+                where.append(f"(m.source_key LIKE 'nas_hub:%' OR m.source IN ({','.join('?' for _ in non_hub)}))")
+                params.extend(non_hub)
+            elif "nas_hub" in sources:
+                where.append("m.source_key LIKE 'nas_hub:%'")
+            else:
+                where.append(f"m.source IN ({','.join('?' for _ in non_hub)})")
+                params.extend(non_hub)
+        elif not include_memory:
+            where.append("m.source NOT IN ('memory_md', 'memory')")
 
-    order_sql = (
-        "m.created_at DESC, bm25(messages_fts)"
-        if recent
-        else "bm25(messages_fts, 1.0, 2.0), m.created_at DESC"
-    )
-    fetch_limit = max(limit * 6, 60)
-    sql = f"""
-        SELECT m.id, m.source, m.conv_id, m.title, m.role, m.step_index, m.created_at, m.content,
-               bm25(messages_fts, 1.0, 2.0) AS rank
-        FROM messages_fts
-        JOIN messages m ON m.id = messages_fts.rowid
-        WHERE {' AND '.join(where)}
-        ORDER BY {order_sql}
-        LIMIT ?
-    """
-    params.append(fetch_limit)
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
+        if role:
+            where.append("m.role = ?")
+            params.append(role)
+
+        has_punct = any(not _TOKEN_RE.fullmatch(t) for t in exact_terms)
+        fetch_limit = max(limit * (25 if has_punct else 8), 500 if has_punct else 80)
+
+        if fts_expr:
+            order_sql = (
+                "m.created_at DESC, bm25(messages_fts)"
+                if recent
+                else "bm25(messages_fts, 1.0, 2.0), m.created_at DESC"
+            )
+            sql = f"""
+                SELECT m.id, m.source, m.conv_id, m.title, m.role, m.step_index, m.created_at, m.content,
+                       bm25(messages_fts, 1.0, 2.0) AS rank
+                FROM messages_fts
+                JOIN messages m ON m.id = messages_fts.rowid
+                WHERE {' AND '.join(where)}
+                ORDER BY {order_sql}
+                LIMIT ?
+            """
+        else:
+            sql = f"""
+                SELECT m.id, m.source, m.conv_id, m.title, m.role, m.step_index, m.created_at, m.content,
+                       0.0 AS rank
+                FROM messages m
+                WHERE {' AND '.join(where)}
+                ORDER BY m.created_at DESC
+                LIMIT ?
+            """
+        params.append(fetch_limit)
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
 
     results: list[dict[str, Any]] = []
     for row in rows:
@@ -1601,33 +2556,32 @@ def run_context(
 ) -> None:
     if not os.path.exists(db_path):
         if as_json:
-            print("[]")
+            _safe_out("[]")
         else:
-            print(EMPTY_DB_HUMAN_GUIDE if sys.stdout.isatty() else f"未找到会话 {conv_id}")
+            _safe_out(EMPTY_DB_HUMAN_GUIDE if _is_tty(sys.stdout) else f"未找到会话 {conv_id}")
         return
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
-    if step is None:
-        rows = conn.execute(
-            """
-            SELECT source, conv_id, title, role, step_index, created_at, content
-            FROM messages WHERE conv_id = ? ORDER BY step_index ASC LIMIT 50
-            """,
-            (conv_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT source, conv_id, title, role, step_index, created_at, content
-            FROM messages WHERE conv_id = ? ORDER BY step_index ASC
-            """,
-            (conv_id,),
-        ).fetchall()
-        if rows:
-            nearest = min(range(len(rows)), key=lambda i: abs(rows[i][4] - step))
-            start = max(0, nearest - window)
-            end = min(len(rows), nearest + window + 1)
-            rows = rows[start:end]
-    conn.close()
+    with closing(_connect_ro_sqlite(db_path, timeout=10.0)) as conn:
+        if step is None:
+            rows = conn.execute(
+                """
+                SELECT source, conv_id, title, role, step_index, created_at, content
+                FROM messages WHERE conv_id = ? ORDER BY step_index ASC LIMIT 50
+                """,
+                (conv_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT source, conv_id, title, role, step_index, created_at, content
+                FROM messages WHERE conv_id = ? ORDER BY step_index ASC
+                """,
+                (conv_id,),
+            ).fetchall()
+            if rows:
+                nearest = min(range(len(rows)), key=lambda i: abs(rows[i][4] - step))
+                start = max(0, nearest - window)
+                end = min(len(rows), nearest + window + 1)
+                rows = rows[start:end]
 
     items = [
         {
@@ -1659,7 +2613,7 @@ def run_context(
 
 
 def run_stats(db_path: str, as_json: bool = False, agent_mode: bool = False) -> None:
-    is_human_tty = sys.stdout.isatty() and not agent_mode
+    is_human_tty = _is_tty(sys.stdout) and not agent_mode
     if not os.path.exists(db_path):
         if as_json:
             print(
@@ -1672,15 +2626,14 @@ def run_stats(db_path: str, as_json: bool = False, agent_mode: bool = False) -> 
         else:
             print(EMPTY_DB_HUMAN_GUIDE if is_human_tty else "数据库尚未初始化，请先运行 recall sync")
         return
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
-    by_source = conn.execute(
-        """
-        SELECT source, count(*), count(DISTINCT conv_id), min(NULLIF(created_at, '')), max(created_at)
-        FROM messages GROUP BY source ORDER BY count(*) DESC
-        """
-    ).fetchall()
-    total = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
-    conn.close()
+    with closing(_connect_ro_sqlite(db_path, timeout=10.0)) as conn:
+        by_source = conn.execute(
+            """
+            SELECT source, count(*), count(DISTINCT conv_id), min(NULLIF(created_at, '')), max(created_at)
+            FROM messages GROUP BY source ORDER BY count(*) DESC
+            """
+        ).fetchall()
+        total = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
     try:
         db_mb = round(os.path.getsize(db_path) / (1024 * 1024), 2)
     except OSError:
@@ -1782,6 +2735,9 @@ def main() -> None:
     if args.cmd == "sync":
         run_sync(db_path, force=args.force, quiet=args.quiet, agent_mode=agent_mode)
     elif args.cmd == "search":
+        if not str(args.query or "").strip():
+            print("查询词为空", file=sys.stderr)
+            sys.exit(1)
         run_search(
             db_path,
             args.query,

@@ -16,6 +16,10 @@ from contextlib import redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 
+_LEDGER_ROOT = str(Path(__file__).resolve().parents[1])
+if _LEDGER_ROOT not in sys.path:
+    sys.path.insert(0, _LEDGER_ROOT)
+
 from collectors.antigravity import classify_antigravity_family, collect_antigravity
 from collectors.claude_code import collect_claude_code
 from collectors.codex_cli import classify_codex_model, collect_codex_cli
@@ -553,7 +557,7 @@ class TestFuzzDemoAndEdgeCases(unittest.TestCase):
                 )
                 self.assertTrue(report["reconciliation"]["passed"])
                 # AG: (1200+800+400) + 250 = 2650; CC: 2000+500+3000 = 5500; CX: 5000+600 = 5600
-                if os.geteuid() != 0:
+                if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
                     self.assertEqual(report["totals"]["total_tokens"], 2650 + 5500 + 5600)
             finally:
                 for lf in locked_files:
@@ -709,30 +713,46 @@ class TestFuzzDemoAndEdgeCases(unittest.TestCase):
                 else:
                     os.environ["PROGRAMFILES"] = old_pf
 
-            # 3. Verify install.sh inside isolated fake HOME sandbox
+            # 3. Verify install.sh / install.ps1 inside isolated fake HOME sandbox
             repo_root = Path(__file__).resolve().parent.parent
             fake_home = base / "fake_home"
             fake_home.mkdir()
-            env = dict(os.environ, HOME=str(fake_home))
-            subprocess.run(
-                ["bash", str(repo_root / "install.sh")],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=True,
-            )
+            if os.name == "nt":
+                env = dict(os.environ, USERPROFILE=str(fake_home), HOME=str(fake_home))
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(repo_root / "install.ps1")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=True,
+                )
+            else:
+                env = dict(os.environ, HOME=str(fake_home))
+                subprocess.run(
+                    ["bash", str(repo_root / "install.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=True,
+                )
             for sub_dir in (".agents/skills/ai-token-ledger/SKILL.md", ".claude/skills/ai-token-ledger/SKILL.md"):
                 installed = fake_home / sub_dir
                 self.assertTrue(installed.is_file())
                 content = installed.read_text(encoding="utf-8")
                 self.assertNotIn("<REPO_DIR>", content)
-                self.assertIn(str(repo_root), content)
+                self.assertNotIn(str(repo_root), content)
+            wrapper = fake_home / ".local" / "bin" / ("token-ledger.cmd" if os.name == "nt" else "token-ledger")
+            self.assertTrue(wrapper.is_file())
+            self.assertIn(str(repo_root), wrapper.read_text(encoding="utf-8"))
 
 
 class TestPricingCliWebAndCard(unittest.TestCase):
     def test_pricing_fuzzy_matching_and_exchange_rate(self) -> None:
         engine = PricingEngine(usd_to_cny=Decimal("7.25"))
+        self.assertEqual(engine.resolve("gemini-pro-orchestrator-neon").family, "Orchestrator (Neon)")
+        self.assertEqual(engine.resolve("deepseek-v4-pro").family, "DeepSeek V4 Pro")
         r_ag = engine.resolve("gemini-4-carbon-medium")
         self.assertEqual(r_ag.vendor, "Google")
         self.assertEqual(r_ag.input_per_1m, Decimal("4.0"))
@@ -877,6 +897,249 @@ class TestPricingCliWebAndCard(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestOrcaMultiRootAndNasMirror(unittest.TestCase):
+    def test_orca_sessions_expansion_and_cross_dir_conv_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gemini_brain = base / "gemini_brain"
+            orca_root = base / "orca" / "agy-sessions"
+
+            # Same conv_id appears in both gemini_brain (older partial) and orca session (complete) + a second orca session
+            dup_cid = "conv-shared-001"
+            for b_dir, out_tok in [
+                (gemini_brain / dup_cid / ".system_generated" / "logs", 200),
+                (orca_root / "hash_a" / "brain" / dup_cid / ".system_generated" / "logs", 500),
+                (orca_root / "hash_b" / "brain" / "conv-orca-only" / ".system_generated" / "logs", 900),
+            ]:
+                b_dir.mkdir(parents=True)
+                (b_dir / "transcript.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-28T09:00:00Z",
+                            "model": "gemini-4-carbon-high",
+                            "input_tokens": 1000,
+                            "output_tokens": out_tok,
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            combined_spec = f"{gemini_brain}{os.pathsep}{orca_root}"
+            cr = collect_antigravity(combined_spec)
+            self.assertTrue(cr.available)
+            self.assertEqual(cr.counted_sessions, {dup_cid, "conv-orca-only"})
+            # dup_cid keeps max snapshot (1000+500=1500), conv-orca-only is (1000+900=1900) => total 3400
+            self.assertEqual(sum(e.total_tokens for e in cr.events), 1500 + 1900)
+            self.assertEqual(cr.deduplicated_records, 1)
+
+    def test_remote_bundle_ascii_safety_for_windows_gbk_ssh(self) -> None:
+        script = _build_remote_bundle(
+            {
+                "host_label": "主力台式机-PC",
+                "tz_offset_minutes": 480,
+                "start_iso": None,
+                "end_iso": None,
+                "skip_sessions": [],
+                "paths": {"antigravity_brain": "C:/Users/中文目录/nonexistent"},
+            }
+        )
+        self.assertTrue(script.isascii())
+        proc = subprocess.run(
+            [sys.executable, "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+            encoding="ascii",
+            timeout=15,
+            check=True,
+        )
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(len(parsed), 3)
+
+    def test_space_iso_py39_periods_host_conservation_and_web_security(self) -> None:
+        from collectors import normalize_iso_for_py39, safe_parse_timestamp, DEFAULT_TZ
+        from ledger.reconcile import resolve_period
+        import urllib.error
+
+        # 1. Space-separated 9-digit fractional seconds & compact +0800 / -0500 timezone offsets
+        norm1 = normalize_iso_for_py39("2026-12-29 03:04:05.123456789+0800")
+        self.assertEqual(norm1, "2026-12-29 03:04:05.123456+08:00")
+        st1 = safe_parse_timestamp("2026-12-29 03:04:05.1-0500", None, DEFAULT_TZ)
+        self.assertIsNotNone(st1)
+
+        # 2. 'week' and 'month' period resolution + 10-dim host conservation check
+        s_wk, e_wk, _ = resolve_period("week")
+        s_mo, e_mo, _ = resolve_period("month")
+        self.assertIsNotNone(s_wk)
+        self.assertIsNotNone(e_wk)
+        self.assertIsNotNone(s_mo)
+        self.assertIsNotNone(e_mo)
+
+        demo_rep = collect_and_reconcile(period="all", demo=True)
+        self.assertEqual(demo_rep["reconciliation"]["host_diff"], 0)
+        tampered_host = json.loads(json.dumps(demo_rep))
+        tampered_host["hosts"][0]["total_tokens"] += 1
+        with self.assertRaises(ReconciliationError):
+            verify_reconciliation(tampered_host)
+
+        # 3. web_server.py XSS escaping, DNS rebinding Host rejection, LRU cache cap, and default_privacy enforcement
+        xss_app = LedgerWebApp(
+            report_builder=lambda p, demo=False: demo_rep,
+            default_period='all";alert(1);</script>',
+            default_privacy=True,
+        )
+        rendered = xss_app.render_index_html()
+        self.assertNotIn('</script><script>', rendered)
+        self.assertNotIn('period: "all";alert(1);', rendered)
+
+        for i in range(45):
+            xss_app.get_report(f"{i + 1}d", demo=True)
+        self.assertLessEqual(len(xss_app._cache), 32)
+
+        srv = create_http_server("127.0.0.1", 0, xss_app)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Unauthenticated ?privacy=0 must NOT unmask when server was started with default_privacy=True
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ledger?period=all&privacy=0", timeout=5) as r_priv:
+                d_priv = json.loads(r_priv.read().decode("utf-8"))
+                self.assertTrue(d_priv.get("privacy_masked"))
+
+            # Public Host header (DNS Rebinding) must be rejected with 403
+            reb_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ledger?period=all",
+                headers={"Host": "rebind.attacker.com:8795"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(reb_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Tunnel header CF-Connecting-IP must be rejected with 403 in LAN mode
+            cf_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ledger?period=all",
+                headers={"CF-Connecting-IP": "203.0.113.42"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_cf:
+                urllib.request.urlopen(cf_req, timeout=5)
+            self.assertEqual(ctx_cf.exception.code, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_round2_codex_cross_period_local_oss_and_antigravity_cache_write(self) -> None:
+        from datetime import datetime, timezone
+        from collectors.codex_cli import classify_codex_model, collect_codex_cli
+        from ledger.pricing import PricingEngine
+
+        # 1. Local OSS models (including codex --oss gpt-oss-* and repo-prefixed models) must resolve to $0 (local_oss)
+        for m_name, prov in (("gpt-oss-20b", "ollama"), ("ollama/qwen3:32b", "openai"), ("custom-tune", "lmstudio")):
+            _, dep = classify_codex_model(m_name, prov)
+            self.assertEqual(dep, "local_oss", msg=f"{m_name}/{prov}")
+
+        pe = PricingEngine()
+        for oss_m in ("gpt-oss-20b", "qwen3-32b", "deepseek-r1:70b", "llama-4-scout", "glm-5-local", "mistral-nemo"):
+            rate = pe.resolve(oss_m, deployment="local_oss")
+            self.assertEqual(rate.matched_key, "(local_oss)", msg=oss_m)
+            self.assertTrue(rate.priced)
+            _, cost_info = pe.price_tokens(oss_m, input_tokens=500_000, output_tokens=100_000, deployment="local_oss")
+            self.assertEqual(cost_info["total"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 2. Antigravity cache_creation_input_tokens & multi-root anonymous step dedup
+            ag_logs = base / "ag_brain" / "conv-cw-01" / ".system_generated" / "logs"
+            ag_logs2 = base / "ag_brain_orca" / "conv-cw-01" / ".system_generated" / "logs"
+            ag_logs.mkdir(parents=True)
+            ag_logs2.mkdir(parents=True)
+            anon_line = json.dumps(
+                {
+                    "created_at": "2026-12-29T02:00:00Z",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 1000,
+                        "output_tokens": 300,
+                        "cache_creation_input_tokens": 4000,
+                        "cache_read_input_tokens": 2000,
+                    },
+                }
+            ) + "\n"
+            (ag_logs / "transcript.jsonl").write_text(anon_line, encoding="utf-8")
+            (ag_logs2 / "transcript.jsonl").write_text(anon_line, encoding="utf-8")
+            ag_res = collect_antigravity(f"{ag_logs.parents[2]}{os.pathsep}{ag_logs2.parents[2]}")
+            self.assertEqual(len(ag_res.events), 1)
+            self.assertEqual(ag_res.events[0].cache_write_5m_tokens, 4000)
+            self.assertEqual(ag_res.events[0].total_tokens, 7300)
+
+            # 3. Codex cross-period additivity: thread created on Day 1 (in state_5.sqlite), turns executed on Day 2 (in live .jsonl)
+            cx_home = base / "codex_home"
+            cx_sess = cx_home / "sessions" / "2026" / "12" / "28"
+            cx_sess.mkdir(parents=True)
+            tid = "019d0000-aaaa-bbbb-cccc-1234567890ab"
+            rollout_fp = cx_sess / f"rollout-2026-12-28T23-55-00-{tid}.jsonl"
+            rollout_fp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": "2026-12-28T15:55:00Z", "type": "session_meta", "payload": {"id": tid, "cwd": "/repo", "model": "gpt-5-codex"}}),
+                        json.dumps({"timestamp": "2026-12-29T02:10:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 40000, "cached_input_tokens": 30000, "output_tokens": 10000}}}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Non-UUID custom rollout file overlapping with gateway skip_session_ids
+            custom_fp = cx_sess / "rollout-custom.jsonl"
+            custom_fp.write_text(
+                json.dumps({"timestamp": "2026-12-29T02:15:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 9000, "cached_input_tokens": 0, "output_tokens": 1000}}}})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            sqlite_db = cx_home / "state_5.sqlite"
+            sconn = sqlite3.connect(str(sqlite_db))
+            try:
+                sconn.execute(
+                    """
+                    CREATE TABLE threads (
+                        id TEXT PRIMARY KEY,
+                        rollout_path TEXT,
+                        created_at INTEGER,
+                        created_at_ms INTEGER,
+                        model_provider TEXT,
+                        model TEXT,
+                        cwd TEXT,
+                        tokens_used INTEGER
+                    )
+                    """
+                )
+                day1_epoch = int(datetime(2026, 12, 28, 15, 55, tzinfo=timezone.utc).timestamp())
+                sconn.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (tid, str(rollout_fp), day1_epoch, day1_epoch * 1000, "openai", "gpt-5-codex", "/repo", 50000),
+                )
+                sconn.commit()
+            finally:
+                sconn.close()
+
+            d1_start = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+            d2_start = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc)
+            d3_start = datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc)
+
+            r_day1 = collect_codex_cli(cx_home, start_dt=d1_start, end_dt=d2_start, tz=timezone.utc, skip_sessions={"rollout-custom"})
+            r_day2 = collect_codex_cli(cx_home, start_dt=d2_start, end_dt=d3_start, tz=timezone.utc, skip_sessions={"rollout-custom"})
+            r_both = collect_codex_cli(cx_home, start_dt=d1_start, end_dt=d3_start, tz=timezone.utc, skip_sessions={"rollout-custom"})
+
+            self.assertEqual(sum(e.total_tokens for e in r_day1.events), 0)
+            self.assertEqual(sum(e.total_tokens for e in r_day2.events), 50000)
+            self.assertEqual(sum(e.total_tokens for e in r_both.events), 50000)
+            self.assertEqual(r_day2.skipped_gateway_sessions, 1)
+            self.assertNotIn("rollout-custom", r_day2.counted_sessions)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -17,8 +18,17 @@ EXCLUDED_PARTS = {
     "secrets",
     "secret",
     "credentials",
-    "token",
 }
+SENSITIVE_EXACT_FILENAMES = {"auth.json", "auth.jsonl", "tokens.json", "tokens.jsonl", "oauth.json", "oauth.jsonl"}
+SENSITIVE_FILENAME_TOKENS = (
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "credential",
+    "secret",
+)
 
 
 @dataclass(slots=True)
@@ -51,10 +61,45 @@ class SourceInventory:
         return asdict(self)
 
 
+def _local_orca_brain_dirs(home: Path) -> list[tuple[str, Path]]:
+    roots: list[Path] = []
+    appdata = os.getenv("APPDATA", "").strip()
+    if appdata:
+        roots.append(Path(appdata) / "orca" / "agy-sessions")
+    roots.extend(
+        [
+            home / "AppData" / "Roaming" / "orca" / "agy-sessions",
+            home / "Library" / "Application Support" / "orca" / "agy-sessions",
+            home / ".config" / "orca" / "agy-sessions",
+        ]
+    )
+    out: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for base in roots:
+        try:
+            if not base.is_dir():
+                continue
+            for sess in sorted(base.iterdir(), key=lambda x: x.name):
+                b_dir = sess / "brain"
+                if not b_dir.is_dir():
+                    continue
+                real_k = str(b_dir.resolve())
+                if real_k not in seen:
+                    seen.add(real_k)
+                    sname = sess.name
+                    if len(sname) > 40:
+                        sname = f"{sname[:28]}_{hashlib.sha1(sname.encode('utf-8')).hexdigest()[:10]}"
+                    out.append((f"antigravity_orca_{sname}", b_dir))
+        except OSError:
+            continue
+    return out
+
+
 def default_sources() -> list[SourceSpec]:
     home = Path.home()
     settings = get_settings()
     sources_root = settings.data_root / "sources"
+    explicit_ag = os.getenv("PALIMPSEST_ANTIGRAVITY_BRAIN_DIR", "").strip()
     specs = [
         SourceSpec(
             "claude",
@@ -67,14 +112,14 @@ def default_sources() -> list[SourceSpec]:
             Path(os.getenv("PALIMPSEST_CODEX_SESSIONS_DIR", str(home / ".codex" / "sessions"))).expanduser(),
         ),
         SourceSpec(
+            "codex_archived",
+            "codex_sessions_jsonl",
+            Path(os.getenv("PALIMPSEST_CODEX_ARCHIVED_DIR", str(home / ".codex" / "archived_sessions"))).expanduser(),
+        ),
+        SourceSpec(
             "antigravity",
             "antigravity_jsonl",
-            Path(
-                os.getenv(
-                    "PALIMPSEST_ANTIGRAVITY_BRAIN_DIR",
-                    str(home / ".gemini" / "antigravity" / "brain"),
-                )
-            ).expanduser(),
+            Path(explicit_ag or str(home / ".gemini" / "antigravity" / "brain")).expanduser(),
             glob="transcript.jsonl",
         ),
         SourceSpec(
@@ -97,12 +142,25 @@ def default_sources() -> list[SourceSpec]:
         ),
     ]
 
+    if not explicit_ag:
+        for orca_name, orca_bdir in _local_orca_brain_dirs(home):
+            specs.append(
+                SourceSpec(
+                    orca_name,
+                    "antigravity_jsonl",
+                    orca_bdir,
+                    glob="transcript.jsonl",
+                )
+            )
+
     if archive_dir := os.getenv("PALIMPSEST_LOG_ARCHIVE_DIR", "").strip():
         specs.append(SourceSpec("log_archive", "archived_logs", Path(archive_dir).expanduser()))
 
     from palimpsest.ingest.remote import parse_remote_hosts
 
+    known_aliases: set[str] = set()
     for remote in parse_remote_hosts(settings.remote_hosts):
+        known_aliases.add(remote.alias)
         mirror = sources_root / "remote" / remote.alias
         remote_host = f"{remote.alias}.local"
         specs.extend(
@@ -129,6 +187,27 @@ def default_sources() -> list[SourceSpec]:
             ]
         )
 
+    remotes_dir = sources_root / "remote"
+    if remotes_dir.is_dir():
+        for child in sorted(remotes_dir.iterdir(), key=lambda x: x.name):
+            if not child.is_dir() or child.name.startswith(".") or child.name in known_aliases:
+                continue
+            alias = child.name
+            remote_host = f"{alias}.local"
+            specs.extend(
+                [
+                    SourceSpec(f"{alias}_claude", "claude_code_jsonl", child / "claude", host=remote_host),
+                    SourceSpec(f"{alias}_codex", "codex_sessions_jsonl", child / "codex", host=remote_host),
+                    SourceSpec(
+                        f"{alias}_antigravity",
+                        "antigravity_jsonl",
+                        child / "antigravity",
+                        glob="transcript.jsonl",
+                        host=remote_host,
+                    ),
+                ]
+            )
+
     return specs
 
 
@@ -136,8 +215,10 @@ def is_safe_transcript_path(path: Path) -> bool:
     lower_parts = {part.lower() for part in path.parts}
     if lower_parts & EXCLUDED_PARTS:
         return False
-    lowered = str(path).lower()
-    return not any(token in lowered for token in ("auth", "credential", "secret", "token"))
+    fname = path.name.lower()
+    if fname in SENSITIVE_EXACT_FILENAMES:
+        return False
+    return not any(token in fname for token in SENSITIVE_FILENAME_TOKENS)
 
 
 def iter_source_files(spec: SourceSpec) -> list[Path]:

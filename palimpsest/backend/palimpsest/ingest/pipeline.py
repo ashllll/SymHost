@@ -6,7 +6,7 @@ import socket
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from palimpsest.adapters.detect import parser_for_source
@@ -119,7 +119,7 @@ def ingest_jsonl_file(
     host = source_host or socket.gethostname()
     source_path = original_path or str(path)
     identity = {}
-    if source_name.endswith("codex"):
+    if source_name.endswith(("codex", "codex_archived")):
         with path.open("rb") as handle:
             try:
                 header = json.loads(handle.readline())
@@ -147,6 +147,21 @@ def ingest_jsonl_file(
                 RawEvent.raw_sha256 == raw_sha,
             )
         )
+        if existing is None and source_name.endswith("_archived"):
+            active_src = source_name[: -len("_archived")]
+            fname = path.name
+            existing = session.scalar(
+                select(RawEvent.id).where(
+                    RawEvent.source_name == active_src,
+                    RawEvent.source_offset == row.offset,
+                    RawEvent.raw_sha256 == raw_sha,
+                    or_(
+                        RawEvent.source_path == fname,
+                        RawEvent.source_path.endswith("/" + fname),
+                        RawEvent.source_path.endswith("\\" + fname),
+                    ),
+                )
+            )
         if existing is not None:
             cursor.offset_bytes = row.next_offset
             cursor.completed_line = row.line_number

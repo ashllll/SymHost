@@ -338,6 +338,24 @@
       "cache_write_1h": 1.5,
       "cache_read": 0.075
     },
+    "gemini-pro-orchestrator-neon": {
+      "vendor": "Google",
+      "family": "Orchestrator (Neon)",
+      "input": 2.25,
+      "output": 11.25,
+      "cache_write": 2.25,
+      "cache_write_1h": 2.25,
+      "cache_read": 0.1125
+    },
+    "gemini-pro-orchestrator": {
+      "vendor": "Google",
+      "family": "Orchestrator (Carbon)",
+      "input": 2.75,
+      "output": 13.75,
+      "cache_write": 2.75,
+      "cache_write_1h": 2.75,
+      "cache_read": 0.1375
+    },
     "gemini-3.1-pro": {
       "vendor": "Google",
       "family": "Gemini 3.1 Pro",
@@ -725,6 +743,24 @@
       "cache_write_1h": 0.0,
       "cache_read": 0.14
     },
+    "deepseek-v4-pro": {
+      "vendor": "Open-Source",
+      "family": "DeepSeek V4 Pro",
+      "input": 0.55,
+      "output": 2.19,
+      "cache_write": 0.0,
+      "cache_write_1h": 0.0,
+      "cache_read": 0.14
+    },
+    "deepseek-v4-flash": {
+      "vendor": "Open-Source",
+      "family": "DeepSeek V4 Flash",
+      "input": 0.14,
+      "output": 0.28,
+      "cache_write": 0.0,
+      "cache_write_1h": 0.0,
+      "cache_read": 0.014
+    },
     "deepseek-v3": {
       "vendor": "Open-Source",
       "family": "DeepSeek V3",
@@ -789,6 +825,8 @@
     {"prefix": "gemini-4-hydrogen", "target": "gemini-4-hydrogen"},
     {"prefix": "gemini-4-helium", "target": "gemini-4-helium"},
     {"prefix": "gemini-helium", "target": "gemini-4-helium"},
+    {"prefix": "gemini-pro-orchestrator-neon", "target": "gemini-pro-orchestrator-neon"},
+    {"prefix": "gemini-pro-orchestrator", "target": "gemini-pro-orchestrator"},
     {"prefix": "gemini-4", "target": "gemini-4-neon"},
     {"prefix": "model_placeholder_", "target": "gemini-4-neon"},
     {"prefix": "gemini-3.1-pro", "target": "gemini-3.1-pro"},
@@ -830,6 +868,9 @@
     {"prefix": "o1", "target": "o1"},
     {"prefix": "deepseek-r1", "target": "deepseek-r1"},
     {"prefix": "deepseek-reasoner", "target": "deepseek-r1"},
+    {"prefix": "deepseek-v4-pro", "target": "deepseek-v4-pro"},
+    {"prefix": "deepseek-v4-flash", "target": "deepseek-v4-flash"},
+    {"prefix": "deepseek-flash", "target": "deepseek-v4-flash"},
     {"prefix": "deepseek", "target": "deepseek-v3"},
     {"prefix": "qwen", "target": "qwen3"},
     {"prefix": "llama", "target": "llama-4"},

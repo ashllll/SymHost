@@ -3,10 +3,23 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_TZ = dt.timezone(dt.timedelta(hours=8), "Asia/Shanghai")
+_ISO_FRAC_RE = re.compile(r"([T ]\d{2}:\d{2}:\d{2})\.(\d+)")
+_COMPACT_TZ_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+
+
+def normalize_iso_for_py39(raw: str) -> str:
+    """Normalize arbitrary fractional seconds (1..9 digits), space separator, Z/z, and compact +HHMM offsets for Python 3.9."""
+    s = raw.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    else:
+        s = _COMPACT_TZ_RE.sub(r"\1:\2", s)
+    return _ISO_FRAC_RE.sub(lambda m: f"{m.group(1)}.{(m.group(2) + '000000')[:6]}", s)
 
 
 def as_dict(val: Any) -> dict[str, Any]:
@@ -97,7 +110,7 @@ def safe_parse_timestamp(
                             return dt_val
                     except (ValueError, OverflowError):
                         pass
-                iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+                iso = normalize_iso_for_py39(s)
                 try:
                     parsed = dt.datetime.fromisoformat(iso)
                     if parsed.tzinfo is None:

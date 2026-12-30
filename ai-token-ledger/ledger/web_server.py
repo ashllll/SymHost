@@ -1,15 +1,75 @@
 """Zero-dependency Apple Daylight interactive web dashboard server."""
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import re
+import socket
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
 from ledger.reconcile import apply_privacy_mask
+
+_SINGLE_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _is_private_lan_ip(ip_str: str) -> bool:
+    raw = (ip_str or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    raw = raw.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_private or addr.is_link_local:
+        return True
+    if addr.version == 4 and addr in ipaddress.ip_network("100.64.0.0/10"):
+        return True
+    return False
+
+
+def _is_allowed_lan_host(host_header: str) -> bool:
+    raw = (host_header or "").split(",", 1)[0].strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        idx = raw.find("]")
+        h = raw[1:idx] if idx > 1 else ""
+    elif ":" in raw:
+        h = raw.rsplit(":", 1)[0].strip()
+    else:
+        h = raw
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(h.split("%", 1)[0])
+        return bool(addr.is_loopback or addr.is_private or addr.is_link_local or addr in ipaddress.ip_network("100.64.0.0/10"))
+    except ValueError:
+        pass
+    try:
+        if h == socket.gethostname().split(".")[0].strip().lower():
+            return True
+    except OSError:
+        pass
+    if _SINGLE_LABEL_RE.match(h):
+        return True
+    if h.endswith((".local", ".lan", ".internal", ".home", ".home.arpa", ".localdomain")):
+        return True
+    extra = os.environ.get("LEDGER_ALLOWED_HOSTS", "").strip()
+    if extra and h in {x.strip().lower() for x in extra.split(",") if x.strip()}:
+        return True
+    return False
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -280,6 +340,13 @@ body.privacy-mode .privacy-banner { display: block; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+@media (max-width: 560px) {
+  .container { padding: 18px 16px 48px; }
+  .page-title { font-size: 28px; }
+  .kpi-grid { gap: 10px; }
+  .kpi-card { padding: 15px 13px 13px; }
+  .kpi-value { font-size: clamp(19px, 5.1vw, 24px); }
 }
 
 .card {
@@ -660,7 +727,7 @@ const VENDOR_COLORS = {
 };
 
 let state = {
-  period: "__INITIAL_PERIOD__",
+  period: __INITIAL_PERIOD_JSON__,
   granularity: "monthly",
   preferredAllGranularity: "monthly",
   manualGranularityForPeriod: {},
@@ -1324,14 +1391,51 @@ class LedgerWebApp:
         self.default_privacy = default_privacy
         self.default_demo = default_demo
         self.cache_ttl_sec = cache_ttl_sec
-        self._cache: dict[tuple[bool, str], tuple[float, dict[str, Any]]] = {}
+        self._max_cache_entries = 32
+        self._min_refresh_interval_sec = 2.0
+        self._cache: OrderedDict[tuple[bool, str], tuple[float, dict[str, Any]]] = OrderedDict()
         self._lock = threading.Lock()
+        self._key_locks: dict[tuple[bool, str], threading.Lock] = {}
 
     def _call_builder(self, period: str, demo: bool) -> dict[str, Any]:
         try:
             return self.report_builder(period, demo=demo)
         except TypeError:
             return self.report_builder(period)
+
+    def _get_or_build(self, cache_key: tuple[bool, str], *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                age = now - cached[0]
+                if (not refresh and age < self.cache_ttl_sec) or (refresh and age < self._min_refresh_interval_sec):
+                    self._cache.move_to_end(cache_key)
+                    return cached[1]
+            klock = self._key_locks.get(cache_key)
+            if klock is None:
+                klock = threading.Lock()
+                self._key_locks[cache_key] = klock
+
+        # Execute expensive directory scan outside global self._lock so distinct/cached requests never starve
+        with klock:
+            now2 = time.monotonic()
+            with self._lock:
+                cached2 = self._cache.get(cache_key)
+                if cached2 is not None:
+                    age2 = now2 - cached2[0]
+                    if (not refresh and age2 < self.cache_ttl_sec) or (refresh and age2 < self._min_refresh_interval_sec):
+                        self._cache.move_to_end(cache_key)
+                        return cached2[1]
+            report = self._call_builder(cache_key[1], cache_key[0])
+            done_ts = time.monotonic()
+            with self._lock:
+                self._cache[cache_key] = (done_ts, report)
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > self._max_cache_entries:
+                    evicted_k, _ = self._cache.popitem(last=False)
+                    self._key_locks.pop(evicted_k, None)
+            return report
 
     def get_report(
         self,
@@ -1341,38 +1445,28 @@ class LedgerWebApp:
         privacy: bool = False,
         demo: bool = False,
     ) -> dict[str, Any]:
-        now = time.monotonic()
-        cache_key = (bool(demo), period)
-        with self._lock:
-            cached = self._cache.get(cache_key)
-            if cached and not refresh and (now - cached[0]) < self.cache_ttl_sec:
-                report = cached[1]
+        clean_period = str(period or self.default_period).strip()[:64]
+        report = self._get_or_build((bool(demo), clean_period), refresh=refresh)
+
+        local_all_empty = False
+        if not demo:
+            if clean_period == "all":
+                local_all_empty = int(report.get("totals", {}).get("total_tokens", 0)) == 0
             else:
-                report = self._call_builder(period, bool(demo))
-                self._cache[cache_key] = (now, report)
+                all_rep = self._get_or_build((False, "all"), refresh=False)
+                local_all_empty = int(all_rep.get("totals", {}).get("total_tokens", 0)) == 0
 
-            # Check whether real local all-time total is 0 so the UI knows when on an empty machine
-            local_all_empty = False
-            if not demo:
-                if period == "all":
-                    local_all_empty = int(report.get("totals", {}).get("total_tokens", 0)) == 0
-                else:
-                    all_cached = self._cache.get((False, "all"))
-                    if all_cached and (now - all_cached[0]) < self.cache_ttl_sec:
-                        all_rep = all_cached[1]
-                    else:
-                        all_rep = self._call_builder("all", False)
-                        self._cache[(False, "all")] = (now, all_rep)
-                    local_all_empty = int(all_rep.get("totals", {}).get("total_tokens", 0)) == 0
-
-        out = apply_privacy_mask(report) if privacy else dict(report)
+        # When server was started with --privacy (default_privacy=True), never allow unauthenticated ?privacy=0 to unmask paths
+        effective_privacy = True if self.default_privacy else bool(privacy)
+        out = apply_privacy_mask(report) if effective_privacy else dict(report)
         out["local_all_empty"] = local_all_empty
         return out
 
     def render_index_html(self) -> str:
+        safe_period_json = json.dumps(str(self.default_period or "today")).replace("</", "<\\/")
         return (
             DASHBOARD_HTML
-            .replace("__INITIAL_PERIOD__", self.default_period)
+            .replace("__INITIAL_PERIOD_JSON__", safe_period_json)
             .replace("__INITIAL_PRIVACY__", "true" if self.default_privacy else "false")
             .replace("__INITIAL_DEMO__", "true" if self.default_demo else "false")
         )
@@ -1392,6 +1486,28 @@ def make_handler(app: LedgerWebApp) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(body)
 
         def do_GET(self) -> None:
+            host_hdr = str(self.headers.get("Host") or "").strip()
+            if not host_hdr or not _is_allowed_lan_host(host_hdr):
+                self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden Host header")
+                return
+            if os.environ.get("LEDGER_ALLOW_WAN", "").strip() != "1":
+                if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray"):
+                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden external tunnel request")
+                    return
+                cip = str(self.client_address[0]) if self.client_address else ""
+                if cip and not _is_private_lan_ip(cip):
+                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden non-LAN client")
+                    return
+                xff = str(self.headers.get("X-Forwarded-For") or "").strip()
+                if xff:
+                    hops = [h.strip() for h in xff.split(",") if h.strip()]
+                    if not hops or not all(_is_private_lan_ip(h) for h in hops):
+                        self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
+                        return
+                xreal = str(self.headers.get("X-Real-IP") or "").strip()
+                if xreal and not _is_private_lan_ip(xreal):
+                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
+                    return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)

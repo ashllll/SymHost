@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import os
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -38,27 +39,37 @@ def resolve_period(
 ) -> tuple[dt.datetime | None, dt.datetime | None, str]:
     """Return (start_dt, end_dt, human_label) for a period spec."""
     ref = (now or dt.datetime.now(tz)).astimezone(tz)
+    # Add a 15-minute clock-skew & mid-scan cushion on live wall-clock runs so multi-host mirrors never drop fresh turns
+    live_end = ref if now is not None else (ref + dt.timedelta(minutes=15))
     today_start = ref.replace(hour=0, minute=0, second=0, microsecond=0)
     p = (period or "today").strip().lower()
 
     if p == "all":
         return None, None, "全周期累计"
     if p == "today":
-        return today_start, ref, f"今日 ({today_start:%Y-%m-%d})"
+        return today_start, live_end, f"今日 ({today_start:%Y-%m-%d})"
     if p == "yesterday":
         y_start = today_start - dt.timedelta(days=1)
         return y_start, today_start, f"昨日 ({y_start:%Y-%m-%d})"
+    if p == "week":
+        s = today_start - dt.timedelta(days=today_start.weekday())
+        return s, live_end, f"本周 ({s:%Y-%m-%d} 至 {today_start:%Y-%m-%d})"
+    if p == "month":
+        m0 = today_start.replace(day=1)
+        return m0, live_end, f"本月 ({m0:%Y-%m})"
     if p == "ytd":
         y0 = today_start.replace(month=1, day=1)
-        return y0, ref, f"{y0.year} 年度累计"
+        return y0, live_end, f"{y0.year} 年度累计"
     if p.endswith("d") and p[:-1].isdigit():
         days = max(1, int(p[:-1]))
         s = today_start - dt.timedelta(days=days - 1)
-        return s, ref, f"近 {days} 天 ({s:%Y-%m-%d} 至 {today_start:%Y-%m-%d})"
+        return s, live_end, f"近 {days} 天 ({s:%Y-%m-%d} 至 {today_start:%Y-%m-%d})"
     if ".." in p:
         left, right = p.split("..", 1)
         d0 = dt.date.fromisoformat(left.strip())
         d1 = dt.date.fromisoformat(right.strip())
+        if d1 < d0:
+            d0, d1 = d1, d0
         s = dt.datetime.combine(d0, dt.time.min, tzinfo=tz)
         e = dt.datetime.combine(d1 + dt.timedelta(days=1), dt.time.min, tzinfo=tz)
         return s, e, f"{d0.isoformat()} 至 {d1.isoformat()}"
@@ -181,8 +192,9 @@ def aggregate_results(
     unpriced_models: set[str] = set()
 
     source_session_sets: dict[str, set[str]] = {k: set() for k in SOURCE_LABELS}
+    seen_event_owner: dict[tuple[str, str, str, int], int] = {}
 
-    for cr in results:
+    for cr_idx, cr in enumerate(results):
         sm = source_map.setdefault(
             cr.source,
             {
@@ -214,6 +226,12 @@ def aggregate_results(
             ev_tot = ev.total_tokens
             if ev_tot <= 0:
                 continue
+            if ev.session_id:
+                dedup_sig = (cr.source, ev.session_id, ev.timestamp_iso, ev_tot)
+                owner_idx = seen_event_owner.setdefault(dedup_sig, cr_idx)
+                if owner_idx != cr_idx:
+                    sm["deduplicated_records"] += 1
+                    continue
 
             m_rate, b_cost = pricing.price_tokens(
                 ev.model,
@@ -529,15 +547,30 @@ def verify_reconciliation(report: dict[str, Any]) -> dict[str, Any]:
     model_sum = sum(int(m["total_tokens"]) for m in report["models"])
     model_diff = model_sum - total_tokens
 
+    host_sum = sum(int(h["total_tokens"]) for h in (report.get("hosts") or []))
+    host_diff = host_sum - total_tokens
+
     daily_sum = sum(int(d["total_tokens"]) for d in report["daily_timeline"])
-    daily_diff = daily_sum - total_tokens
-    if report["daily_timeline"] and int(report["daily_timeline"][-1]["cumulative_tokens"]) != total_tokens:
-        daily_diff = int(report["daily_timeline"][-1]["cumulative_tokens"]) - total_tokens
+    daily_cum_err = 0
+    daily_vendor_err = 0
+    running_daily = 0
+    for d in report["daily_timeline"]:
+        d_tot = int(d["total_tokens"])
+        running_daily += d_tot
+        daily_cum_err += abs(int(d["cumulative_tokens"]) - running_daily)
+        daily_vendor_err += abs(sum(int(v) for v in (d.get("vendors") or {}).values()) - d_tot)
+    daily_diff = abs(daily_sum - total_tokens) + daily_cum_err + daily_vendor_err
 
     monthly_sum = sum(int(m["total_tokens"]) for m in report["monthly_timeline"])
-    monthly_diff = monthly_sum - total_tokens
-    if report["monthly_timeline"] and int(report["monthly_timeline"][-1]["cumulative_tokens"]) != total_tokens:
-        monthly_diff = int(report["monthly_timeline"][-1]["cumulative_tokens"]) - total_tokens
+    monthly_cum_err = 0
+    monthly_vendor_err = 0
+    running_monthly = 0
+    for m in report["monthly_timeline"]:
+        m_tot = int(m["total_tokens"])
+        running_monthly += m_tot
+        monthly_cum_err += abs(int(m["cumulative_tokens"]) - running_monthly)
+        monthly_vendor_err += abs(sum(int(v) for v in (m.get("vendors") or {}).values()) - m_tot)
+    monthly_diff = abs(monthly_sum - total_tokens) + monthly_cum_err + monthly_vendor_err
 
     overlap_sessions = report.get("_gateway_overlap_sessions") or []
     gateway_overlap = len(overlap_sessions)
@@ -550,6 +583,7 @@ def verify_reconciliation(report: dict[str, Any]) -> dict[str, Any]:
         "source_bucket_diffs": abs(source_in_diff) + abs(source_out_diff) + abs(source_cw_diff) + abs(source_cr_diff),
         "vendor_diff": vendor_diff,
         "model_diff": model_diff,
+        "host_diff": host_diff,
         "daily_timeline_diff": daily_diff,
         "monthly_timeline_diff": monthly_diff,
         "gateway_session_overlap": gateway_overlap,
@@ -617,8 +651,26 @@ def collect_and_reconcile(
             report = apply_privacy_mask(report)
         return report
 
+    explicit_sandbox = (
+        hosts_path is None
+        and (antigravity_dir is not None or claude_dir is not None or codex_dir is not None)
+    )
     hosts_cfg = load_hosts_config(hosts_path)
-    include_local = True if not hosts_cfg else bool(hosts_cfg.get("include_local", True))
+    env_inc_local = os.environ.get("LEDGER_INCLUDE_LOCAL", "").strip().lower()
+    env_has_mirrors = bool(os.environ.get("LEDGER_MIRRORS_ROOT", "").strip())
+    if explicit_sandbox:
+        include_local = True
+    elif hosts_cfg is not None and "include_local" in hosts_cfg:
+        include_local = bool(hosts_cfg.get("include_local", True))
+    elif env_inc_local in ("0", "false", "no"):
+        include_local = False
+    elif env_inc_local in ("1", "true", "yes"):
+        include_local = True
+    elif env_has_mirrors:
+        # When running against a centralized multi-host LEDGER_MIRRORS_ROOT, default to mirror-only to avoid 2x local+mirror double-counting
+        include_local = False
+    else:
+        include_local = True
     local_label = (hosts_cfg or {}).get("local_label") or None
 
     results = []
@@ -665,13 +717,16 @@ def collect_and_reconcile(
             )
         )
 
-    remote_results, fleet_statuses = collect_remote_hosts(
-        hosts_cfg,
-        start_dt=start_dt,
-        end_dt=end_dt,
-        skip_sessions=gateway_sessions,
-        tz=tz,
-    )
+    if explicit_sandbox:
+        remote_results, fleet_statuses = [], []
+    else:
+        remote_results, fleet_statuses = collect_remote_hosts(
+            hosts_cfg,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            skip_sessions=gateway_sessions,
+            tz=tz,
+        )
     results.extend(remote_results)
 
     report = aggregate_results(

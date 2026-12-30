@@ -9,30 +9,30 @@ description: 统计全平台 AI Token 消耗与官方 API 等额账单（自动�
 
 ## 快速命令
 
-假设仓库位于 `<REPO_DIR>`（Windows 环境下将 `python3` 替换为 `python`）：
+统一通过本地命令包装器 `token-ledger`（位于 `~/.local/bin/token-ledger` 或 Windows `~/.local/bin/token-ledger.cmd`，由仓库 `install.sh` / `install.ps1` 自动生成，零硬编码路径）调用：
 
 1. 查看今日或全周期终端账单摘要（新机器无数据时可加 `--demo` 预览多厂商合成示例账单）：
 ```bash
-python3 "<REPO_DIR>/token_ledger.py" summary --period today
-python3 "<REPO_DIR>/token_ledger.py" summary --period 7d
-python3 "<REPO_DIR>/token_ledger.py" summary --period 30d
-python3 "<REPO_DIR>/token_ledger.py" summary --period all
-python3 "<REPO_DIR>/token_ledger.py" summary --demo
+token-ledger summary --period today
+token-ledger summary --period 7d
+token-ledger summary --period 30d
+token-ledger summary --period all
+token-ledger summary --demo
 ```
 
 2. 输出标准化 JSON（供其他面板或自动化脚本读取，支持 `--privacy` 脱敏）：
 ```bash
-python3 "<REPO_DIR>/token_ledger.py" json --period today --privacy
+token-ledger json --period today --privacy
 ```
 
 3. 启动本地交互式 Web 看板（默认端口 `8795`）：
 ```bash
-python3 "<REPO_DIR>/token_ledger.py" web --port 8795
+token-ledger web --port 8795
 ```
 
 4. 渲染 2x / 4x 超清分享长图 PNG（默认自动开启隐私脱敏隐藏本地目录）：
 ```bash
-python3 "<REPO_DIR>/token_ledger.py" card --period all --scale 2 --out /tmp/ai-token-card.png
+token-ledger card --period all --scale 2 --out /tmp/ai-token-card.png
 ```
 
 ## 汇报规范

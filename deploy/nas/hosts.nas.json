@@ -1,0 +1,23 @@
+{
+  "projects_dir": "/data/local-empty",
+  "fleet_url": "",
+  "hub_url": "",
+  "launchd_prefixes": [],
+  "hosts": [
+    {
+      "id": "nas",
+      "name": "飞牛 NAS (fnOS)",
+      "code": "NS",
+      "shortRole": "7×24h 记忆母库 · 账单总控",
+      "role": "局域网中心底座 · 三端记忆双向同步 Hub、会话原档镜像仓与全网 Token 账单看板",
+      "spec": "fnOS x86_64 · Docker Hub & NVMe/HDD Pool",
+      "kind": "nas-linux",
+      "nas_slots": 4,
+      "local": true,
+      "host": "127.0.0.1",
+      "image": "mac-mini.webp",
+      "mounts": []
+    }
+  ],
+  "projects": []
+}

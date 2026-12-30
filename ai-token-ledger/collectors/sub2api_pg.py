@@ -144,8 +144,9 @@ def collect_sub2api_pg(
             sid_clauses.append(f"created_at >= {ph}")
             sid_params.append(lookback.isoformat() if is_sqlite else lookback)
         if end_dt is not None:
+            lookahead = end_dt + dt.timedelta(minutes=5)
             sid_clauses.append(f"created_at < {ph}")
-            sid_params.append(end_dt.isoformat() if is_sqlite else end_dt)
+            sid_params.append(lookahead.isoformat() if is_sqlite else lookahead)
 
         cur = conn.cursor()
         cur.execute(
@@ -163,6 +164,13 @@ def collect_sub2api_pg(
             time_clauses.append(f"created_at < {ph}")
             time_params.append(end_dt.isoformat() if is_sqlite else end_dt)
         where_sql = f"WHERE {' AND '.join(time_clauses)}" if time_clauses else ""
+
+        in_window_sids_clauses = ["session_id IS NOT NULL", "session_id <> ''", *time_clauses]
+        cur.execute(
+            f"SELECT DISTINCT session_id FROM usage_logs WHERE {' AND '.join(in_window_sids_clauses)}",
+            tuple(time_params),
+        )
+        active_window_sessions = {safe_str(r[0]) for r in cur.fetchall() if r and safe_str(r[0])}
 
         if is_sqlite:
             cur.execute(
@@ -265,7 +273,7 @@ def collect_sub2api_pg(
             source="sub2api_pg",
             available=True,
             events=events,
-            counted_sessions=set(gateway_sessions),
+            counted_sessions=active_window_sessions,
             gateway_sessions=gateway_sessions,
             files_scanned=1,
             diagnostics={"gateway_sessions_count": len(gateway_sessions)},

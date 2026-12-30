@@ -415,7 +415,7 @@ code {
 /* ---------- 总览第一层：7 台真机一屏阵列 ---------- */
 .fleet-grid {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 12px;
 }
 .mach-card {
@@ -507,12 +507,18 @@ code {
   font-weight: 600;
   color: var(--ink);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .mach-role {
   margin-top: 2px;
   font-size: 11.5px;
   color: var(--muted);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .mach-metric {
   margin-top: 12px;
@@ -1598,8 +1604,10 @@ code {
   color: var(--muted);
 }
 .cmp-row-lbl {
-  grid-column: 1 / -1;
-  padding: 14px 0 6px;
+  grid-column: 1;
+  display: flex;
+  align-items: center;
+  padding: 14px 12px 14px 0;
   border-top: 1px solid var(--divider);
   text-align: left;
   font-size: 12px;
@@ -1607,7 +1615,8 @@ code {
   color: var(--muted);
 }
 .cmp-val {
-  padding: 2px 0 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--divider);
   font-size: 22px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;

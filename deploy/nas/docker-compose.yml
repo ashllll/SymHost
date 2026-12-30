@@ -1,0 +1,65 @@
+services:
+  symhost-hub:
+    image: python:3.12-slim
+    container_name: symhost-hub
+    user: "${SYMHOST_UID:-1000}:${SYMHOST_GID:-1000}"
+    restart: unless-stopped
+    working_dir: /app/ai-town/web-console
+    command: ["python3", "server.py", "8880"]
+    ports:
+      - "8880:8880"
+    environment:
+      TZ: Asia/Shanghai
+      HOME: /tmp/symhost-hub-home
+      AITOWN_CONSOLE_CACHE: /data
+      AITOWN_MIRRORS_ROOT: /data/mirrors
+      AITOWN_RECALL_HUB_DB: /data/recall_hub.db
+      AITOWN_HOSTS_CONFIG: /app/deploy/nas/hosts.nas.json
+      AITOWN_EDGE_TOKEN: ${SYMHOST_EDGE_TOKEN:-}
+    volumes:
+      - ../../:/app:ro
+      - ./data:/data
+      # Optional NAS storage volumes: mount via local docker-compose.override.yml or .env
+      - ${SYMHOST_VOL_1:-./data/local-empty}:${SYMHOST_VOL_1_MNT:-/mnt/vol-a}:ro
+      - ${SYMHOST_VOL_2:-./data/local-empty}:${SYMHOST_VOL_2_MNT:-/mnt/vol-b}:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8880/version', timeout=4).read()"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  symhost-ledger:
+    image: python:3.12-slim
+    container_name: symhost-ledger
+    user: "${SYMHOST_UID:-1000}:${SYMHOST_GID:-1000}"
+    restart: unless-stopped
+    working_dir: /app/ai-token-ledger
+    command: ["python3", "token_ledger.py", "web", "--host", "0.0.0.0", "--port", "8795"]
+    ports:
+      - "8795:8795"
+    environment:
+      TZ: Asia/Shanghai
+      HOME: /tmp/symhost-ledger-home
+      LEDGER_INCLUDE_LOCAL: "0"
+      LEDGER_MIRRORS_ROOT: /data/mirrors
+      ANTIGRAVITY_BRAIN_DIR: /data/local-empty/ag
+    volumes:
+      - ../../:/app:ro
+      - ./data:/data:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8795/api/health', timeout=4).read()"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

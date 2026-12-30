@@ -30,7 +30,23 @@ from collectors import (
 )
 
 CLOUD_OPENAI_PREFIXES = ("gpt", "o1", "o3", "o4", "codex", "chatgpt")
-LOCAL_OSS_PREFIXES = ("qwen", "llama", "deepseek", "glm", "mistral", "gemma", "phi", "yi-", "codestral")
+LOCAL_OSS_PREFIXES = (
+    "gpt-oss",
+    "qwen",
+    "llama",
+    "deepseek",
+    "glm",
+    "mistral",
+    "mixtral",
+    "gemma",
+    "phi",
+    "yi-",
+    "codestral",
+    "codellama",
+    "starcoder",
+    "ollama",
+    "local",
+)
 UUID_TAIL_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 
 
@@ -39,13 +55,14 @@ def classify_codex_model(model: Any, provider: Any = None) -> tuple[str, str]:
     m = safe_str(model)
     prov = safe_str(provider).lower()
     low = m.lower()
+    base_low = low.split("/")[-1]
 
-    if low.startswith(LOCAL_OSS_PREFIXES):
+    if low.startswith(LOCAL_OSS_PREFIXES) or base_low.startswith(LOCAL_OSS_PREFIXES):
         return m, "local_oss"
-    if low.startswith(CLOUD_OPENAI_PREFIXES):
-        return m, "cloud"
     if prov and prov not in ("openai", "azure", ""):
         return (m or f"{prov}-local"), "local_oss"
+    if low.startswith(CLOUD_OPENAI_PREFIXES) or base_low.startswith(CLOUD_OPENAI_PREFIXES):
+        return m, "cloud"
     if not m:
         return "gpt-codex", "cloud"
     return m, "cloud"
@@ -92,10 +109,16 @@ def collect_codex_cli(
         )
 
     if root.name == "sessions":
+        arch_sib = root.parent / "archived_sessions"
+        session_dirs = [root, arch_sib] if arch_sib.is_dir() else [root]
+        sqlite_path = root.parent / "state_5.sqlite"
+    elif root.name == "archived_sessions":
         session_dirs = [root]
         sqlite_path = root.parent / "state_5.sqlite"
     else:
-        session_dirs = [root / "sessions", root / "archived_sessions"]
+        sub_dirs = [root / "sessions", root / "archived_sessions"]
+        has_standard_subs = any(d.is_dir() for d in sub_dirs)
+        session_dirs = sub_dirs if has_standard_subs else [root]
         sqlite_path = root / "state_5.sqlite"
 
     skip = set(skip_sessions or ())
@@ -104,6 +127,7 @@ def collect_codex_cli(
     skipped_gateway: set[str] = set()
     seen_jsonl_sessions: set[str] = set()
     seen_rollout_paths: set[str] = set()
+    seen_rollout_basenames: set[str] = set()
     deduplicated = 0
     files_scanned = 0
     unreadable_files = 0
@@ -133,15 +157,15 @@ def collect_codex_cli(
                     continue
 
                 sid = _extract_session_id_from_filename(fp)
-                seen_rollout_paths.add(str(fp))
-                try:
-                    seen_rollout_paths.add(str(fp.resolve()))
-                except OSError:
-                    pass
+                has_uuid_fname = bool(UUID_TAIL_RE.search(fp.stem))
+                if has_uuid_fname and (sid in seen_jsonl_sessions or fp.name in seen_rollout_basenames):
+                    deduplicated += 1
+                    continue
 
-                if sid in skip:
+                if has_uuid_fname and sid in skip:
                     skipped_gateway.add(sid)
                     seen_jsonl_sessions.add(sid)
+                    seen_rollout_basenames.add(fp.name)
                     continue
 
                 try:
@@ -156,6 +180,7 @@ def collect_codex_cli(
                 cwd: str = ""
                 previous: dict[str, int] | None = None
                 session_skipped = False
+                saw_token_record = False
                 file_events: list[UsageEvent] = []
 
                 try:
@@ -175,6 +200,10 @@ def collect_codex_cli(
                                 meta_id = safe_str(payload.get("id"))
                                 if meta_id:
                                     sid = meta_id
+                                if sid in seen_jsonl_sessions:
+                                    deduplicated += 1
+                                    session_skipped = True
+                                    break
                                 if sid in skip:
                                     skipped_gateway.add(sid)
                                     seen_jsonl_sessions.add(sid)
@@ -245,7 +274,10 @@ def collect_codex_cli(
                                         "output": min(current["output"], safe_nonneg_int(last.get("output_tokens"))),
                                     }
                                 else:
-                                    delta = dict(current)
+                                    delta = {
+                                        k: (current[k] if current[k] < previous[k] else (current[k] - previous[k]))
+                                        for k in ("input", "cached", "output")
+                                    }
                             else:
                                 delta = {
                                     "input": current["input"] - previous["input"],
@@ -264,6 +296,7 @@ def collect_codex_cli(
                             out_tok = max(0, delta["output"])
                             if uncached_in + cached_read + out_tok <= 0:
                                 continue
+                            saw_token_record = True
 
                             if start_dt is not None and stamp < start_dt:
                                 continue
@@ -293,13 +326,25 @@ def collect_codex_cli(
                     unreadable_files += 1
                     continue
 
-                if not session_skipped:
+                if not session_skipped and sid in skip:
+                    skipped_gateway.add(sid)
                     seen_jsonl_sessions.add(sid)
-                    if file_events:
-                        for ev in file_events:
-                            ev.session_id = sid
-                        events.extend(file_events)
-                        counted_sessions.add(sid)
+                    seen_rollout_basenames.add(fp.name)
+                    session_skipped = True
+
+                if not session_skipped and (saw_token_record or file_events):
+                    seen_jsonl_sessions.add(sid)
+                    seen_rollout_paths.add(str(fp))
+                    seen_rollout_basenames.add(fp.name)
+                    try:
+                        seen_rollout_paths.add(str(fp.resolve()))
+                    except OSError:
+                        pass
+                if not session_skipped and file_events:
+                    for ev in file_events:
+                        ev.session_id = sid
+                    events.extend(file_events)
+                    counted_sessions.add(sid)
 
     # Optional SQLite state fallback for threads whose rollout JSONL files were migrated/pruned
     try:
@@ -309,19 +354,38 @@ def collect_codex_cli(
 
     if has_sqlite:
         try:
-            conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
-            conn.row_factory = sqlite3.Row
+            base_uri = sqlite_path.resolve().as_uri()
             try:
-                rows = conn.execute(
-                    """
-                    SELECT id, rollout_path, created_at, created_at_ms,
-                           model_provider, model, cwd, tokens_used
-                    FROM threads
-                    WHERE tokens_used > 0
-                    """
-                ).fetchall()
-            finally:
-                conn.close()
+                conn = sqlite3.connect(base_uri + "?mode=ro", uri=True, timeout=5.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT id, rollout_path, created_at, created_at_ms,
+                               model_provider, model, cwd, tokens_used
+                        FROM threads
+                        WHERE tokens_used > 0
+                        """
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.OperationalError as op_exc:
+                op_msg = str(op_exc).lower()
+                if "locked" in op_msg or "busy" in op_msg or os.access(sqlite_path.parent, os.W_OK):
+                    raise
+                conn = sqlite3.connect(base_uri + "?mode=ro&immutable=1", uri=True, timeout=5.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT id, rollout_path, created_at, created_at_ms,
+                               model_provider, model, cwd, tokens_used
+                        FROM threads
+                        WHERE tokens_used > 0
+                        """
+                    ).fetchall()
+                finally:
+                    conn.close()
 
             cr_ratio = max(0.0, min(0.98, float(sqlite_cache_read_ratio)))
             out_ratio = max(0.0, min(1.0 - cr_ratio, float(sqlite_output_ratio)))
@@ -329,10 +393,15 @@ def collect_codex_cli(
             for r in rows:
                 tid = safe_str(r["id"])
                 rpath = safe_str(r["rollout_path"])
+                rbase = os.path.basename(rpath.replace("\\", "/")) if rpath else ""
                 if tid in skip:
                     skipped_gateway.add(tid)
                     continue
-                if tid in seen_jsonl_sessions or (rpath and rpath in seen_rollout_paths):
+                if (
+                    tid in seen_jsonl_sessions
+                    or (rpath and rpath in seen_rollout_paths)
+                    or (rbase and rbase in seen_rollout_basenames)
+                ):
                     continue
 
                 raw_epoch = r["created_at_ms"] if r["created_at_ms"] is not None else r["created_at"]
