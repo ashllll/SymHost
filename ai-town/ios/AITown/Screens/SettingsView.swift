@@ -244,7 +244,7 @@ struct SettingsView: View {
                     HStack {
                         Text("局域网地址")
                         Spacer()
-                        TextField("可选（如 192.168.1.20:8886）", text: $lanServerURL)
+                        TextField("可选（如 192.0.2.20:8886）", text: $lanServerURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)

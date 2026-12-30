@@ -1,6 +1,7 @@
 """Zero-dependency Apple Daylight interactive web dashboard server."""
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import os
@@ -1491,23 +1492,48 @@ def make_handler(app: LedgerWebApp) -> type[BaseHTTPRequestHandler]:
                 self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden Host header")
                 return
             if os.environ.get("LEDGER_ALLOW_WAN", "").strip() != "1":
-                if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray"):
-                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden external tunnel request")
-                    return
+                tok = (
+                    os.environ.get("LEDGER_EDGE_TOKEN", "").strip()
+                    or os.environ.get("AITOWN_EDGE_TOKEN", "").strip()
+                    or os.environ.get("SYMHOST_EDGE_TOKEN", "").strip()
+                )
+                proxy_hdrs = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP", "Via", "CF-Ray")
+                has_proxy = any(str(self.headers.get(h) or "").strip() for h in proxy_hdrs)
                 cip = str(self.client_address[0]) if self.client_address else ""
-                if cip and not _is_private_lan_ip(cip):
-                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden non-LAN client")
-                    return
-                xff = str(self.headers.get("X-Forwarded-For") or "").strip()
-                if xff:
-                    hops = [h.strip() for h in xff.split(",") if h.strip()]
-                    if not hops or not all(_is_private_lan_ip(h) for h in hops):
-                        self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
-                        return
-                xreal = str(self.headers.get("X-Real-IP") or "").strip()
-                if xreal and not _is_private_lan_ip(xreal):
-                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
-                    return
+                is_direct_private = (not has_proxy) and (not cip or _is_private_lan_ip(cip))
+                if not is_direct_private:
+                    if tok:
+                        auth_hdr = str(self.headers.get("Authorization") or "").strip()
+                        alt_hdr = str(self.headers.get("X-SymHost-Token") or "").strip()
+                        provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else alt_hdr
+                        if not provided or not hmac.compare_digest(provided.encode("utf-8"), tok.encode("utf-8")):
+                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden: invalid token")
+                            return
+                    else:
+                        if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray"):
+                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden external tunnel request")
+                            return
+                        allow_insecure = (
+                            os.environ.get("LEDGER_ALLOW_INSECURE_LAN", "").strip() == "1"
+                            or os.environ.get("AITOWN_ALLOW_INSECURE_LAN", "").strip() == "1"
+                        )
+                        if has_proxy:
+                            if not allow_insecure:
+                                self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden proxied request without token")
+                                return
+                            xff = str(self.headers.get("X-Forwarded-For") or "").strip()
+                            if xff:
+                                hops = [h.strip() for h in xff.split(",") if h.strip()]
+                                if not hops or not all(_is_private_lan_ip(h) for h in hops):
+                                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
+                                    return
+                            xreal = str(self.headers.get("X-Real-IP") or "").strip()
+                            if xreal and not _is_private_lan_ip(xreal):
+                                self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
+                                return
+                        if cip and not _is_private_lan_ip(cip):
+                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden non-LAN client")
+                            return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)

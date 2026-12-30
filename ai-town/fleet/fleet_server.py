@@ -31,7 +31,7 @@ DEFAULT_CONFIG_PATHS = [
     ROOT.parent / "config" / "hosts.json",
     ROOT / "hosts.json",
 ]
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("FLEET_PORT", os.environ.get("PORT", "8800")))
+PORT = int(os.environ.get("FLEET_PORT", os.environ.get("PORT", "8800")))
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -100,8 +100,18 @@ def resolve(m: dict) -> str:
         return m.get("fallback", m["host"])
 
 
+def _agent_auth_headers() -> dict[str, str]:
+    tok = (
+        os.environ.get("FLEET_AGENT_TOKEN", "").strip()
+        or os.environ.get("AITOWN_EDGE_TOKEN", "").strip()
+        or os.environ.get("SYMHOST_EDGE_TOKEN", "").strip()
+    )
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
 def fetch(url: str, timeout: float = 2.5) -> dict:
-    with _opener.open(url, timeout=timeout) as r:
+    req = urllib.request.Request(url, headers=_agent_auth_headers())
+    with _opener.open(req, timeout=timeout) as r:
         return json.loads(r.read() or b"{}")
 
 
@@ -349,5 +359,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        PORT = int(sys.argv[1])
     threading.Thread(target=FLEET.loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

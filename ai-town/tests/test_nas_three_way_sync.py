@@ -14,6 +14,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 import urllib.parse
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -29,8 +30,11 @@ for p in (WEB_CONSOLE_DIR, FLEET_DIR, RECALL_DIR, LEDGER_DIR):
 
 import edge_hub  # noqa: E402
 import edge_sync  # noqa: E402
+import fleet_agent  # noqa: E402
+import fleet_server  # noqa: E402
 import recall  # noqa: E402
 from ledger.reconcile import collect_and_reconcile  # noqa: E402
+from ledger.web_server import LedgerWebApp, create_http_server  # noqa: E402
 
 
 class _MiniHubServer:
@@ -124,27 +128,178 @@ _LAN_DOCKER_GW = "172." + "18.0.1"
 
 class TestEdgeHubSecurityAndChunkInvariants(unittest.TestCase):
     def test_lan_and_token_auth_boundaries(self) -> None:
-        # 1. Zero-token LAN mode accepts RFC1918 & loopback with valid LAN Host, rejects missing/public Host & tunnel headers
+        # 1. Zero-token default mode allows loopback direct peers with valid LAN Host,
+        #    rejects non-loopback LAN IPs and ALL proxy forwarding headers without explicit opt-in.
         lan_h = {"Host": f"{_LAN_HUB_IP}:8880"}
-        self.assertFalse(edge_hub.is_authorized_edge_request({}, _LAN_CLIENT_IP, ""))
-        self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, _LAN_CLIENT_IP, ""))
-        self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, _LAN_10_IP, ""))
-        self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, _LAN_172_IP, ""))
-        self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, "127.0.0.1", ""))
-        self.assertFalse(edge_hub.is_authorized_edge_request(lan_h, "8.8.8.8", ""))
-        self.assertFalse(edge_hub.is_authorized_edge_request({**lan_h, "X-Forwarded-For": "127.0.0.1"}, "8.8.8.8", ""))
-        self.assertFalse(edge_hub.is_authorized_edge_request({**lan_h, "CF-Ray": "abc"}, "127.0.0.1", ""))
-        self.assertFalse(edge_hub.is_authorized_edge_request({**lan_h, "X-Forwarded-For": "203.0.113.9"}, "127.0.0.1", ""))
-        self.assertTrue(edge_hub.is_authorized_edge_request({**lan_h, "X-Forwarded-For": _LAN_CLIENT_IP}, _LAN_DOCKER_GW, ""))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AITOWN_ALLOW_INSECURE_LAN", None)
+            os.environ.pop("AITOWN_TRUST_LAN_SUBNETS", None)
+            self.assertFalse(edge_hub.is_authorized_edge_request({}, _LAN_CLIENT_IP, ""))
+            self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, "127.0.0.1", ""))
+            self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, "::1", ""))
+            self.assertFalse(edge_hub.is_authorized_edge_request(lan_h, _LAN_CLIENT_IP, ""))
+            self.assertFalse(edge_hub.is_authorized_edge_request(lan_h, _LAN_10_IP, ""))
+            self.assertFalse(edge_hub.is_authorized_edge_request(lan_h, _LAN_172_IP, ""))
+            self.assertFalse(edge_hub.is_authorized_edge_request(lan_h, "8.8.8.8", ""))
+            for ph, pv in (
+                ("X-Forwarded-For", "127.0.0.1"),
+                ("X-Real-IP", "127.0.0.1"),
+                ("Forwarded", "for=127.0.0.1"),
+                ("CF-Connecting-IP", "127.0.0.1"),
+                ("Via", "1.1 proxy"),
+                ("CF-Ray", "abc"),
+            ):
+                self.assertFalse(
+                    edge_hub.is_authorized_edge_request({**lan_h, ph: pv}, "127.0.0.1", ""),
+                    msg=f"Expected rejection for proxy header {ph}",
+                )
 
-        # 2. Token mode enforces constant-time bearer verification regardless of LAN IP
+        # 2. Explicit AITOWN_TRUST_LAN_SUBNETS opt-in allows direct peer in listed subnet only
+        with patch.dict(os.environ, {"AITOWN_TRUST_LAN_SUBNETS": "192.0.2.0/24,10.0.0.0/8"}, clear=False):
+            os.environ.pop("AITOWN_ALLOW_INSECURE_LAN", None)
+            self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, _LAN_10_IP, ""))
+            self.assertFalse(edge_hub.is_authorized_edge_request(lan_h, _LAN_172_IP, ""))
+            self.assertFalse(
+                edge_hub.is_authorized_edge_request({**lan_h, "X-Forwarded-For": _LAN_10_IP}, _LAN_10_IP, "")
+            )
+
+        # 3. Explicit AITOWN_ALLOW_INSECURE_LAN=1 restores legacy LAN + private XFF mode (still blocks CF headers)
+        with patch.dict(os.environ, {"AITOWN_ALLOW_INSECURE_LAN": "1"}, clear=False):
+            self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, _LAN_CLIENT_IP, ""))
+            self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, _LAN_10_IP, ""))
+            self.assertTrue(edge_hub.is_authorized_edge_request(lan_h, _LAN_172_IP, ""))
+            self.assertFalse(edge_hub.is_authorized_edge_request(lan_h, "8.8.8.8", ""))
+            self.assertFalse(edge_hub.is_authorized_edge_request({**lan_h, "CF-Ray": "abc"}, "127.0.0.1", ""))
+            self.assertFalse(
+                edge_hub.is_authorized_edge_request({**lan_h, "X-Forwarded-For": "203.0.113.9"}, "127.0.0.1", "")
+            )
+            self.assertTrue(
+                edge_hub.is_authorized_edge_request({**lan_h, "X-Forwarded-For": _LAN_CLIENT_IP}, _LAN_DOCKER_GW, "")
+            )
+
+        # 4. Token mode enforces constant-time bearer verification regardless of loopback/LAN IP
+        self.assertFalse(edge_hub.is_authorized_edge_request({}, "127.0.0.1", "secret-123"))
         self.assertFalse(edge_hub.is_authorized_edge_request({}, _LAN_CLIENT_IP, "secret-123"))
         self.assertFalse(
-            edge_hub.is_authorized_edge_request({"Authorization": "Bearer wrong"}, _LAN_CLIENT_IP, "secret-123")
+            edge_hub.is_authorized_edge_request({"Authorization": "Bearer wrong"}, "127.0.0.1", "secret-123")
         )
         self.assertTrue(
             edge_hub.is_authorized_edge_request({"Authorization": "Bearer secret-123"}, _LAN_CLIENT_IP, "secret-123")
         )
+
+    def test_malformed_vols_sanitized_before_persist_and_in_to_disks_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_fp = Path(tmp) / "heartbeats.json"
+            store = edge_hub.EdgeHeartbeatStore(state_fp)
+            store.record(
+                {
+                    "host_id": "win-bad",
+                    "snapshot": {
+                        "vols": [
+                            {"mount": "C:/", "total": "abc", "used": "xyz", "avail": None, "pct": "nan"},
+                            {"mount": "D:/", "total": 100 * 1024 ** 3, "used": 40 * 1024 ** 3, "avail": 60 * 1024 ** 3},
+                            "not-a-dict",
+                        ]
+                    },
+                },
+                "127.0.0.1",
+            )
+            persisted = json.loads(state_fp.read_text(encoding="utf-8"))
+            saved_vols = persisted["win-bad"]["snapshot"]["vols"]
+            self.assertEqual(len(saved_vols), 1)
+            self.assertEqual(saved_vols[0]["mount"], "D:/")
+
+            disks = store.to_disks_entry("win-bad")
+            assert disks is not None
+            self.assertEqual(len(disks), 1)
+            self.assertEqual(disks[0]["pct"], 40)
+
+            # Even if pre-existing poisoned state is already loaded in memory, to_disks_entry never crashes
+            store._nodes["win-poison"] = {
+                "host_id": "win-poison",
+                "snapshot": {"vols": [{"mount": "E:/", "total": "abc", "used": "bad", "pct": "oops"}]},
+                "last_seen": time.time(),
+            }
+            self.assertIsNone(store.to_disks_entry("win-poison"))
+
+    def test_fleet_agent_auth_and_loop_guard(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("FLEET_AGENT_TOKEN", "AITOWN_EDGE_TOKEN", "SYMHOST_EDGE_TOKEN", "AITOWN_ALLOW_INSECURE_LAN", "AITOWN_TRUST_LAN_SUBNETS"):
+                os.environ.pop(k, None)
+            # Zero-token mode allows direct unproxied loopback & RFC1918 TCP peers, rejects proxy headers & public IPs
+            self.assertTrue(fleet_agent._is_authorized_agent_request({}, "127.0.0.1"))
+            self.assertTrue(fleet_agent._is_authorized_agent_request({}, _LAN_CLIENT_IP))
+            self.assertTrue(fleet_agent._is_authorized_agent_request({}, _LAN_10_IP))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({}, "8.8.8.8"))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({"X-Forwarded-For": "127.0.0.1"}, "127.0.0.1"))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({"X-Forwarded-For": _LAN_CLIENT_IP}, _LAN_CLIENT_IP))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({"Forwarded": "for=127.0.0.1"}, "127.0.0.1"))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({"Via": "1.1 proxy"}, "127.0.0.1"))
+            self.assertEqual(fleet_server._agent_auth_headers(), {})
+        with patch.dict(os.environ, {"FLEET_AGENT_TOKEN": "tok-abc"}, clear=False):
+            self.assertFalse(fleet_agent._is_authorized_agent_request({}, "127.0.0.1"))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({}, _LAN_CLIENT_IP))
+            self.assertTrue(fleet_agent._is_authorized_agent_request({"Authorization": "Bearer tok-abc"}, _LAN_CLIENT_IP))
+            self.assertEqual(fleet_server._agent_auth_headers(), {"Authorization": "Bearer tok-abc"})
+            seen_auth: list[str] = []
+
+            class _FakeResp:
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return b'{"ok": true}'
+
+            def _fake_open(req: object, timeout: float = 0) -> _FakeResp:
+                seen_auth.append(req.get_header("Authorization"))  # type: ignore[attr-defined]
+                return _FakeResp()
+
+            with patch.object(fleet_server._opener, "open", side_effect=_fake_open):
+                self.assertEqual(fleet_server.fetch("http://192.0.2.20:18801/api/agent"), {"ok": True})
+            self.assertEqual(seen_auth, ["Bearer tok-abc"])
+        src = (FLEET_DIR / "fleet_agent.py").read_text(encoding="utf-8")
+        self.assertIn("timeout = 15", src)
+        self.assertIn("except Exception:", src)
+
+    def test_ledger_web_server_browser_get_and_proxy_auth(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        app = LedgerWebApp(report_builder=lambda _p, **_kw: {"ok": True})
+        srv = create_http_server("127.0.0.1", 0, app)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with patch.dict(os.environ, {"SYMHOST_EDGE_TOKEN": "edge-secret-99"}, clear=False):
+                os.environ.pop("LEDGER_ALLOW_WAN", None)
+                os.environ.pop("LEDGER_ALLOW_INSECURE_LAN", None)
+                # 1. Direct loopback/LAN browser GET / without Authorization succeeds
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn(b"AI Token Ledger", r.read())
+                # 2. Proxied GET without Bearer token is rejected (403)
+                req_no_tok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/health",
+                    headers={"X-Forwarded-For": "127.0.0.1"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_no_tok, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                # 3. Proxied GET with valid Bearer token succeeds (200)
+                req_tok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/health",
+                    headers={"X-Forwarded-For": "127.0.0.1", "Authorization": "Bearer edge-secret-99"},
+                )
+                with urllib.request.urlopen(req_tok, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertTrue(json.loads(r.read())["ok"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_mirror_path_traversal_and_secret_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -837,18 +992,18 @@ class TestThreeWayPcNasMacEndToEnd(unittest.TestCase):
         self.assertFalse(edge_hub.is_private_lan_ip("10.evil.com"))
         self.assertTrue(edge_hub.is_private_lan_ip("fe80::1%eth0"))
         self.assertFalse(
-            edge_hub.is_authorized_edge_request({"Host": "attacker.example.com:8880"}, _LAN_CLIENT_IP, "")
+            edge_hub.is_authorized_edge_request({"Host": "attacker.example.com:8880"}, "127.0.0.1", "")
         )
         self.assertTrue(
-            edge_hub.is_authorized_edge_request({"Host": f"{_LAN_HUB_IP}:8880"}, _LAN_CLIENT_IP, "")
+            edge_hub.is_authorized_edge_request({"Host": f"{_LAN_HUB_IP}:8880"}, "127.0.0.1", "")
         )
         self.assertTrue(
-            edge_hub.is_authorized_edge_request({"Host": "hub.example.lan:8880"}, _LAN_CLIENT_IP, "")
+            edge_hub.is_authorized_edge_request({"Host": "hub.example.lan:8880"}, "127.0.0.1", "")
         )
         self.assertFalse(
             edge_hub.is_authorized_edge_request(
                 {"Host": f"{_LAN_HUB_IP}:8880", "Sec-Fetch-Site": "cross-site"},
-                _LAN_CLIENT_IP,
+                "127.0.0.1",
                 "",
                 is_mutation=True,
             )
@@ -856,7 +1011,7 @@ class TestThreeWayPcNasMacEndToEnd(unittest.TestCase):
         self.assertFalse(
             edge_hub.is_authorized_edge_request(
                 {"Host": f"{_LAN_HUB_IP}:8880", "Origin": "http://evil.site"},
-                _LAN_CLIENT_IP,
+                "127.0.0.1",
                 "",
                 is_mutation=True,
             )

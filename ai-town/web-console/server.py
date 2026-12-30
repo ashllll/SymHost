@@ -982,7 +982,10 @@ def collect_disks() -> dict:
                 rc, txt = sh(["df", "-h", *valid_mounts], 8)
                 out[hid] = parse_df(txt) if rc == 0 else None
         else:
-            hb_disks = EDGE_HEARTBEATS.to_disks_entry(hid)
+            try:
+                hb_disks = EDGE_HEARTBEATS.to_disks_entry(hid)
+            except Exception:
+                hb_disks = None
             if hb_disks is not None:
                 out[hid] = hb_disks
                 continue
@@ -996,7 +999,10 @@ def collect_disks() -> dict:
 
     for extra_id in EDGE_HEARTBEATS.list_ids():
         if extra_id not in configured_ids:
-            out[extra_id] = EDGE_HEARTBEATS.to_disks_entry(extra_id)
+            try:
+                out[extra_id] = EDGE_HEARTBEATS.to_disks_entry(extra_id)
+            except Exception:
+                out[extra_id] = None
     return out
 
 
@@ -1179,7 +1185,10 @@ def collect_live_once() -> None:
                 hw[hid] = None
     for extra_id in EDGE_HEARTBEATS.list_ids():
         if extra_id not in configured_ids or hw.get(extra_id) is None:
-            hb_hw = EDGE_HEARTBEATS.to_hw_entry(extra_id)
+            try:
+                hb_hw = EDGE_HEARTBEATS.to_hw_entry(extra_id)
+            except Exception:
+                hb_hw = None
             if hb_hw is not None:
                 hw[extra_id] = hb_hw
     with live_lock:

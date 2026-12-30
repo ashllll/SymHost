@@ -11,6 +11,7 @@ Linux（/proc/stat + /proc/meminfo + nvidia-smi）与 Windows（Win32 ctypes 零
 from __future__ import annotations
 
 import argparse
+import hmac
 import ipaddress
 import json
 import os
@@ -527,13 +528,81 @@ def collect_local_snapshot(profile: str = "local", service_defs: list[dict] | No
     return snap
 
 
+_PROXY_FORWARD_HEADERS = (
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "Forwarded",
+    "CF-Connecting-IP",
+    "Via",
+    "CF-Ray",
+)
+
+
+def _strip_ip(ip_raw: str) -> str:
+    return (ip_raw or "").strip().strip("[]").replace("::ffff:", "").split("%", 1)[0]
+
+
+def _is_loopback_client(ip_raw: str) -> bool:
+    raw = _strip_ip(ip_raw)
+    if raw.lower() == "localhost":
+        return True
+    try:
+        return bool(ipaddress.ip_address(raw).is_loopback)
+    except ValueError:
+        return False
+
+
+def _is_trusted_subnet_client(ip_raw: str) -> bool:
+    raw_cfg = os.environ.get("AITOWN_TRUST_LAN_SUBNETS", "").strip()
+    if not raw_cfg:
+        return False
+    try:
+        addr = ipaddress.ip_address(_strip_ip(ip_raw))
+    except ValueError:
+        return False
+    for part in raw_cfg.split(","):
+        cidr = part.strip()
+        if not cidr:
+            continue
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen > 0 and addr in net:
+            return True
+    return False
+
+
 def _is_lan_client(ip_raw: str) -> bool:
-    raw = (ip_raw or "").strip().replace("::ffff:", "").split("%", 1)[0]
+    raw = _strip_ip(ip_raw)
     try:
         addr = ipaddress.ip_address(raw)
         return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
     except ValueError:
         return False
+
+
+def _is_authorized_agent_request(headers, client_ip: str) -> bool:
+    tok = (
+        os.environ.get("FLEET_AGENT_TOKEN", "").strip()
+        or os.environ.get("AITOWN_EDGE_TOKEN", "").strip()
+        or os.environ.get("SYMHOST_EDGE_TOKEN", "").strip()
+    )
+    if tok:
+        auth_hdr = str(headers.get("Authorization") or "").strip()
+        alt_hdr = str(headers.get("X-SymHost-Token") or "").strip()
+        provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else alt_hdr
+        return bool(provided) and hmac.compare_digest(provided.encode("utf-8"), tok.encode("utf-8"))
+
+    if headers.get("CF-Connecting-IP") or headers.get("CF-Ray"):
+        return False
+    if any(str(headers.get(h) or "").strip() for h in _PROXY_FORWARD_HEADERS):
+        return False
+    if _is_lan_client(client_ip):
+        return True
+    if _is_trusted_subnet_client(client_ip):
+        return True
+    return False
 
 
 def main() -> None:
@@ -550,19 +619,24 @@ def main() -> None:
     def loop() -> None:
         while True:
             time.sleep(3)
-            snap = collect_local_snapshot(args.profile, use_macmon=args.macmon)
-            with lock:
-                state["data"] = snap
+            try:
+                snap = collect_local_snapshot(args.profile, use_macmon=args.macmon)
+                with lock:
+                    state["data"] = snap
+            except Exception:
+                time.sleep(2)
 
     threading.Thread(target=loop, daemon=True).start()
 
     class H(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, *a) -> None:
             pass
 
         def do_GET(self) -> None:
             cip = str(self.client_address[0]) if self.client_address else ""
-            if not _is_lan_client(cip):
+            if not _is_authorized_agent_request(self.headers, cip):
                 self.send_response(403)
                 self.end_headers()
                 return

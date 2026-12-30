@@ -170,6 +170,63 @@ def is_same_origin_browser_write(headers: Any) -> bool:
     return origin_host == req_host
 
 
+_PROXY_FORWARD_HEADERS = (
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "Forwarded",
+    "CF-Connecting-IP",
+    "Via",
+    "CF-Ray",
+)
+
+
+def _strip_ip_literal(ip_raw: str) -> str:
+    raw = (ip_raw or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    if raw.lower().startswith("::ffff:"):
+        raw = raw[7:]
+    return raw
+
+
+def _is_loopback_ip(ip_raw: str) -> bool:
+    raw = _strip_ip_literal(ip_raw)
+    if not raw:
+        return False
+    if raw.lower() == "localhost":
+        return True
+    try:
+        return bool(ipaddress.ip_address(raw).is_loopback)
+    except ValueError:
+        return False
+
+
+def _is_trusted_lan_subnet_ip(ip_raw: str, env_var: str = "AITOWN_TRUST_LAN_SUBNETS") -> bool:
+    raw_cfg = os.environ.get(env_var, "").strip()
+    if not raw_cfg:
+        return False
+    raw = _strip_ip_literal(ip_raw)
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    for part in raw_cfg.split(","):
+        cidr = part.strip()
+        if not cidr:
+            continue
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen == 0:
+            continue
+        if addr in net:
+            return True
+    return False
+
+
 def is_authorized_edge_request(
     headers: Any,
     client_ip: str,
@@ -177,7 +234,7 @@ def is_authorized_edge_request(
     *,
     is_mutation: bool = False,
 ) -> bool:
-    """校验边缘同步请求权限：配置了令牌时强制常量时间比对；未配置时仅允许局域网直连并拦截 DNS Rebinding / 跨站 CSRF。"""
+    """校验边缘同步请求权限：配置了令牌时强制常量时间比对；未配置时仅允许本机环回直连并拦截代理头/DNS Rebinding/跨站 CSRF（局域网免令牌需显式 opt-in）。"""
     if is_mutation and not is_same_origin_browser_write(headers):
         return False
 
@@ -190,23 +247,34 @@ def is_authorized_edge_request(
             return False
         return hmac.compare_digest(provided.encode("utf-8"), tok.encode("utf-8"))
 
-    # 零配置局域网模式：拒绝经过外部隧道代理或携带公网域名 Host（DNS Rebinding）的请求
-    if _hdr_get(headers, "CF-Connecting-IP") or _hdr_get(headers, "CF-Ray"):
-        return False
+    # 零配置模式：拦截公网域名 Host（DNS Rebinding）与外部隧道头
     host_hdr = _hdr_get(headers, "Host").strip()
     if not host_hdr or not is_allowed_lan_host(host_hdr):
         return False
-    if not is_private_lan_ip(client_ip):
+    if _hdr_get(headers, "CF-Connecting-IP") or _hdr_get(headers, "CF-Ray"):
         return False
-    xff_raw = _hdr_get(headers, "X-Forwarded-For").strip()
-    if xff_raw:
-        hops = [h.strip() for h in xff_raw.split(",") if h.strip()]
-        if not hops or not all(is_private_lan_ip(h) for h in hops):
+
+    allow_insecure_lan = os.environ.get("AITOWN_ALLOW_INSECURE_LAN", "").strip() == "1"
+    has_proxy_hdr = any(bool(_hdr_get(headers, h).strip()) for h in _PROXY_FORWARD_HEADERS)
+    if has_proxy_hdr:
+        if not allow_insecure_lan:
             return False
-    x_real = _hdr_get(headers, "X-Real-IP").strip()
-    if x_real and not is_private_lan_ip(x_real):
-        return False
-    return True
+        xff_raw = _hdr_get(headers, "X-Forwarded-For").strip()
+        if xff_raw:
+            hops = [h.strip() for h in xff_raw.split(",") if h.strip()]
+            if not hops or not all(is_private_lan_ip(h) for h in hops):
+                return False
+        x_real = _hdr_get(headers, "X-Real-IP").strip()
+        if x_real and not is_private_lan_ip(x_real):
+            return False
+
+    if _is_loopback_ip(client_ip):
+        return True
+    if _is_trusted_lan_subnet_ip(client_ip):
+        return True
+    if allow_insecure_lan and is_private_lan_ip(client_ip):
+        return True
+    return False
 
 
 def is_safe_mirror_rel_path(rel_path: str) -> bool:
@@ -278,6 +346,37 @@ def _fmt_gb_str(num_bytes: int | float) -> str:
     return f"{max(1, round(val / (1024 ** 2)))}M"
 
 
+def _sanitize_vols(raw_vols: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_vols, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for v in raw_vols:
+        if not isinstance(v, dict):
+            continue
+        tot = _safe_int(v.get("total"), 0)
+        if tot <= 0:
+            continue
+        used = max(0, _safe_int(v.get("used"), 0))
+        avail = max(0, _safe_int(v.get("avail"), 0))
+        raw_pct = v.get("pct")
+        if raw_pct is not None and not isinstance(raw_pct, bool):
+            pct = max(0, min(100, _safe_int(raw_pct, round(used / max(1, tot) * 100))))
+        else:
+            pct = max(0, min(100, round(used / max(1, tot) * 100)))
+        cleaned: dict[str, Any] = {
+            "mount": str(v.get("mount") or "/"),
+            "total": tot,
+            "used": used,
+            "avail": avail,
+            "pct": pct,
+        }
+        for sk in ("size_str", "used_str", "avail_str"):
+            if v.get(sk) is not None:
+                cleaned[sk] = str(v.get(sk))
+        out.append(cleaned)
+    return out
+
+
 class EdgeHeartbeatStore:
     """管理 PC / Mac 边缘节点主动推送的实时算力与磁盘心跳快照。"""
 
@@ -336,7 +435,9 @@ class EdgeHeartbeatStore:
         host_id = str(payload.get("host_id") or "").strip().lower()
         if not HOST_ID_RE.match(host_id):
             raise ValueError("invalid host_id")
-        snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else {}
+        snap = dict(payload.get("snapshot")) if isinstance(payload.get("snapshot"), dict) else {}
+        if "vols" in snap:
+            snap["vols"] = _sanitize_vols(snap.get("vols"))
         now = time.time()
         lan_ip = str(payload.get("lan_ip") or "").strip()
         clean_client_ip = client_ip.replace("::ffff:", "")
@@ -547,22 +648,30 @@ class EdgeHeartbeatStore:
             return None
         snap = entry.get("snapshot") or {}
         raw_vols = snap.get("vols") or []
-        if not raw_vols:
+        if not isinstance(raw_vols, list) or not raw_vols:
             return None
         out = []
         for v in raw_vols:
-            if not isinstance(v, dict) or not v.get("total"):
+            if not isinstance(v, dict):
                 continue
-            tot = int(v.get("total") or 0)
-            used = int(v.get("used") or 0)
-            avail = int(v.get("avail") or 0)
+            tot = _safe_int(v.get("total"), 0)
+            if tot <= 0:
+                continue
+            used = max(0, _safe_int(v.get("used"), 0))
+            avail = max(0, _safe_int(v.get("avail"), 0))
+            raw_pct = v.get("pct")
+            pct = (
+                max(0, min(100, _safe_int(raw_pct, round(used / max(1, tot) * 100))))
+                if raw_pct is not None and not isinstance(raw_pct, bool)
+                else max(0, min(100, round(used / max(1, tot) * 100)))
+            )
             out.append(
                 {
                     "mount": str(v.get("mount") or "/"),
                     "size": str(v.get("size_str") or _fmt_gb_str(tot)),
                     "used": str(v.get("used_str") or _fmt_gb_str(used)),
                     "avail": str(v.get("avail_str") or _fmt_gb_str(avail)),
-                    "pct": int(v.get("pct") if v.get("pct") is not None else round(used / max(1, tot) * 100)),
+                    "pct": pct,
                 }
             )
         return out or None
