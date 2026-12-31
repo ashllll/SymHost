@@ -134,7 +134,14 @@ def single_instance_lock(lock_file: Path | None = None, host_id: str = "edge") -
     for target in candidates:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            fh = target.open("a+")
+            flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(str(target), flags, 0o600)
+            fh = os.fdopen(fd, "a+")
             break
         except OSError:
             fh = None

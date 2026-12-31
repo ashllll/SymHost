@@ -1285,7 +1285,8 @@ function svPushPump() {
   const scp = spawn('/usr/bin/scp', ['-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', src, `${SVM_HOST}:${dst}.part`], { stdio: 'ignore' });
   scp.on('close', (code) => {
     if (code !== 0) { pushBusy = false; log('[sv] 推送远端媒体失败', name, code); setTimeout(svPushPump, 30e3); return; }
-    const mv = spawn('/usr/bin/ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', SVM_HOST, `mv '${dst}.part' '${dst}'`], { stdio: 'ignore' });
+    const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+    const mv = spawn('/usr/bin/ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', SVM_HOST, `mv -- ${sq(dst + '.part')} ${sq(dst)}`], { stdio: 'ignore' });
     mv.on('close', (c2) => {
       pushBusy = false;
       if (c2 === 0) { svm[name] = { k: svmKey(base), t: Date.now() }; try { writeJson(SVM_FILE, svm); } catch {} }

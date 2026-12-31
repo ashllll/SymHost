@@ -123,6 +123,7 @@ def collect_sub2api_pg(
 
     owns_conn = False
     conn = conn_override
+    cur = None
     try:
         if conn is None:
             conn = _open_pg_connection(eff_dsn, cfg_path)
@@ -219,9 +220,19 @@ def collect_sub2api_pg(
                     )
                 )
         else:
-            tz_name = tz.tzname(None) or "Asia/Shanghai"
-            if tz_name.startswith("UTC"):
+            offset_td = tz.utcoffset(None)
+            raw_tz = (tz.tzname(None) or "").strip()
+            if offset_td == dt.timedelta(hours=8):
                 tz_name = "Asia/Shanghai"
+            elif offset_td == dt.timedelta(0):
+                tz_name = "UTC"
+            elif offset_td is not None:
+                total_min = int(offset_td.total_seconds() // 60)
+                sign = "+" if total_min >= 0 else "-"
+                hh, mm = divmod(abs(total_min), 60)
+                tz_name = f"{sign}{hh:02d}:{mm:02d}"
+            else:
+                tz_name = raw_tz or "UTC"
             cur.execute(
                 f"""
                 SELECT (date_trunc('day', created_at AT TIME ZONE {ph}))::date AS d,
@@ -268,7 +279,6 @@ def collect_sub2api_pg(
                     )
                 )
 
-        cur.close()
         return CollectorResult(
             source="sub2api_pg",
             available=True,
@@ -285,6 +295,11 @@ def collect_sub2api_pg(
             diagnostics={"error": str(exc)},
         )
     finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
         if owns_conn and conn is not None:
             try:
                 conn.close()

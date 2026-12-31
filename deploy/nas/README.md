@@ -30,6 +30,12 @@ powershell -ExecutionPolicy Bypass -File .\deploy\nas\setup-edge.ps1 -HubUrl "ht
 - `-Schedule` 会注册无窗口后台定时任务 `SymHostEdgeSync`（每 2 分钟静默增量同步）。
 - 如需在局域网其他设备浏览器打开这台 PC 的三栏工作台，在 `agy-suite/agy-web` 下运行 `.\setup.ps1; .\ops.ps1 start`（`:8889`，已自动支持 Orca 守护进程发现）。
 
+## 安全环境变量（可选）
+
+- `FLEET_BIND_HOST`：`fleet_server.py` / `fleet_agent.py` 监听地址，默认 `127.0.0.1`（容器/跨机直连时显式设为局域网接口 IP 或配合反向代理）。
+- `FLEET_AGENT_TOKEN` / `AITOWN_EDGE_TOKEN` / `SYMHOST_EDGE_TOKEN`：启用 Bearer Token 校验；未配置 Token 时默认仅放行直连 loopback，`AITOWN_ALLOW_INSECURE_LAN=1` 可显式放行无代理头的直连 RFC1918 局域网主机。
+- `LEDGER_REQUIRE_TOKEN_ON_DIRECT_LAN`：`:8795` 账单看板默认允许直连无代理头的 RFC1918/loopback 浏览器只读 `GET /`；设为 `1` 后即使直连局域网也强制要求 Bearer Token（经反向代理或公网 IP 始终强制鉴权）。
+
 ## 3. Mac 端接入
 
 在 macOS 终端运行：

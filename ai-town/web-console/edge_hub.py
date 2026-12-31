@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import base64
+import glob
 import hashlib
 import hmac
 import ipaddress
@@ -23,6 +24,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -32,7 +34,16 @@ from typing import Any
 
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 _UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
-_LAN_IP_RE = re.compile(r"^[A-Za-z0-9.:-]{1,64}$")
+_LAN_IP_RE = re.compile(r"^[0-9a-fA-F:.]{2,64}$")
+
+
+def _normalize_lan_ip(raw: str) -> str:
+    cand = _strip_ip_literal(raw)
+    try:
+        addr = ipaddress.ip_address(cand)
+    except ValueError:
+        return ""
+    return str(addr) if is_private_lan_ip(str(addr), allow_cgnat=True) else ""
 _SAFE_IMG_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SINGLE_LABEL_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 ALLOWED_MIRROR_PREFIXES = ("antigravity/", "claude/", "codex/")
@@ -422,14 +433,30 @@ class EdgeHeartbeatStore:
         now = time.time()
         if not force and (now - self._last_persist) < 10.0:
             return
+        tmp_path: str | None = None
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self._nodes, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.state_file)
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=str(self.state_file.parent),
+                prefix=f".{self.state_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                json.dump(self._nodes, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.state_file)
+            tmp_path = None
             self._last_persist = now
         except OSError:
-            pass
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def record(self, payload: dict[str, Any], client_ip: str) -> dict[str, Any]:
         host_id = str(payload.get("host_id") or "").strip().lower()
@@ -439,10 +466,10 @@ class EdgeHeartbeatStore:
         if "vols" in snap:
             snap["vols"] = _sanitize_vols(snap.get("vols"))
         now = time.time()
-        lan_ip = str(payload.get("lan_ip") or "").strip()
-        clean_client_ip = client_ip.replace("::ffff:", "")
-        if lan_ip and lan_ip not in ("127.0.0.1", "::1") and _LAN_IP_RE.match(lan_ip):
-            effective_ip = lan_ip
+        norm_lan_ip = _normalize_lan_ip(str(payload.get("lan_ip") or ""))
+        clean_client_ip = _strip_ip_literal(client_ip)
+        if norm_lan_ip and norm_lan_ip not in ("127.0.0.1", "::1"):
+            effective_ip = norm_lan_ip
         else:
             effective_ip = clean_client_ip if _LAN_IP_RE.match(clean_client_ip) else ""
         raw_img = os.path.basename(str(payload.get("image") or "").strip())
@@ -785,7 +812,7 @@ class EdgeMirrorStore:
                 except OSError:
                     pass
                 if target.parent.is_dir():
-                    for p_cand in target.parent.glob(target.name + "*.part"):
+                    for p_cand in target.parent.glob(glob.escape(target.name) + "*.part"):
                         try:
                             p_cand.unlink()
                         except OSError:
@@ -825,6 +852,9 @@ class EdgeMirrorStore:
             mtime = time.time()
         is_final = bool(payload.get("is_final", True))
         b64_str = str(payload.get("data_b64") or "")
+        max_b64_len = (4 * 1024 * 1024 * 4) // 3 + 16
+        if len(b64_str) > max_b64_len:
+            raise ValueError("chunk exceeds 4MB limit")
         chunk = base64.b64decode(b64_str.encode("ascii"), validate=True) if b64_str else b""
         if len(chunk) > 4 * 1024 * 1024:
             raise ValueError("chunk exceeds 4MB limit")

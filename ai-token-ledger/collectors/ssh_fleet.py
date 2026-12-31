@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -206,6 +207,9 @@ def collect_remote_hosts(
         ssh_target = str(entry.get("ssh_target") or "").strip()
         if not ssh_target:
             continue
+        if ssh_target.startswith("-"):
+            statuses.append({"host": name, "ok": False, "error": "invalid ssh_target leading dash"})
+            continue
         timeout_sec = max(3, int(entry.get("connect_timeout_sec") or 8))
         payload = {
             "host_label": name,
@@ -218,7 +222,15 @@ def collect_remote_hosts(
         script = _build_remote_bundle(payload)
         py_bin = str(entry.get("python_bin") or "").strip()
         if py_bin:
-            quoted_py = f'"{py_bin}"' if (" " in py_bin and not py_bin.startswith('"')) else py_bin
+            is_win = str(entry.get("os") or "").lower().startswith("win")
+            if is_win and any(ch in py_bin for ch in '&|^%;><"\'\r\n'):
+                statuses.append({"host": name, "ok": False, "error": "invalid python_bin shell metacharacter"})
+                continue
+            quoted_py = (
+                (f'"{py_bin}"' if (" " in py_bin and not py_bin.startswith('"')) else py_bin)
+                if is_win
+                else shlex.quote(py_bin)
+            )
             remote_cmd = [quoted_py, "-"]
         elif str(entry.get("os") or "").lower().startswith("win"):
             remote_cmd = ["python", "-"]
@@ -232,6 +244,7 @@ def collect_remote_hosts(
                     "BatchMode=yes",
                     "-o",
                     f"ConnectTimeout={timeout_sec}",
+                    "--",
                     ssh_target,
                     *remote_cmd,
                 ],

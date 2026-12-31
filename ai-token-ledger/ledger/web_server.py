@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 import urllib.parse
+import weakref
 from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -549,6 +550,28 @@ body.privacy-mode .privacy-banner { display: block; }
   color: var(--subtle);
   padding-top: 12px;
 }
+.auth-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--card);
+  border: 1px solid #f59e0b66;
+  border-radius: 14px;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+}
+.auth-banner.visible { display: flex; }
+.auth-banner input {
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  min-width: 220px;
+}
 </style>
 </head>
 <body>
@@ -573,6 +596,14 @@ body.privacy-mode .privacy-banner { display: block; }
 </header>
 
 <main class="container">
+  <div class="auth-banner" id="auth-banner">
+    <div class="guide-text" id="auth-banner-msg">当前访问需要 Bearer Token（反向代理或启用了 <code>LEDGER_REQUIRE_TOKEN_ON_DIRECT_LAN=1</code>）</div>
+    <div class="controls">
+      <input type="password" id="ledger-token-input" placeholder="输入 Bearer Token（仅保存在 sessionStorage）" />
+      <button class="primary-btn" id="btn-save-token">应用 Token</button>
+    </div>
+  </div>
+
   <div class="guide-banner" id="empty-guide-banner">
     <div class="guide-text">当前尚未在本机 <code>~/.gemini</code> / <code>~/.claude</code> / <code>~/.codex</code> 检出本地会话记录</div>
     <button class="primary-btn" id="btn-try-demo">一键预览多厂商示例账单</button>
@@ -814,6 +845,22 @@ function resolveEffectiveGranularity(period) {
   return "daily";
 }
 
+const TOKEN_KEY = "ledger_edge_token";
+function authHeaders(extra = {}) {
+  const tok = (sessionStorage.getItem(TOKEN_KEY) || "").trim();
+  return tok ? Object.assign({ "Authorization": "Bearer " + tok }, extra) : extra;
+}
+function showAuthBanner(msg) {
+  const b = document.getElementById("auth-banner");
+  if (!b) return;
+  if (msg) document.getElementById("auth-banner-msg").textContent = msg;
+  b.classList.add("visible");
+}
+function hideAuthBanner() {
+  const b = document.getElementById("auth-banner");
+  if (b) b.classList.remove("visible");
+}
+
 async function fetchReport(refresh = false, animateChart = true) {
   const params = new URLSearchParams({
     period: state.period,
@@ -821,7 +868,16 @@ async function fetchReport(refresh = false, animateChart = true) {
     demo: state.demo ? "1" : "0",
     refresh: refresh ? "1" : "0"
   });
-  const res = await fetch(`/api/ledger?${params.toString()}`);
+  const res = await fetch(`/api/ledger?${params.toString()}`, { headers: authHeaders() });
+  if (res.status === 401 || res.status === 403) {
+    showAuthBanner(`访问受限（HTTP ${res.status}），请输入有效的 Bearer Token 后重试。`);
+    return;
+  }
+  if (!res.ok) {
+    showAuthBanner(`加载失败（HTTP ${res.status}），请稍后刷新重试。`);
+    return;
+  }
+  hideAuthBanner();
   const data = await res.json();
   state.report = data;
   if (!state.demo && data.local_all_empty !== undefined) {
@@ -1366,6 +1422,19 @@ document.getElementById("btn-exit-demo").addEventListener("click", () => {
 });
 document.getElementById("btn-refresh").addEventListener("click", () => fetchReport(true, true));
 document.getElementById("btn-replay").addEventListener("click", () => renderChart(state.report, true));
+const _tokInput = document.getElementById("ledger-token-input");
+if (_tokInput) {
+  _tokInput.value = sessionStorage.getItem(TOKEN_KEY) || "";
+  document.getElementById("btn-save-token").addEventListener("click", () => {
+    const v = _tokInput.value.trim();
+    if (v) sessionStorage.setItem(TOKEN_KEY, v);
+    else sessionStorage.removeItem(TOKEN_KEY);
+    fetchReport(false, true);
+  });
+  _tokInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") document.getElementById("btn-save-token").click();
+  });
+}
 
 syncControls();
 fetchReport(false, true);
@@ -1396,7 +1465,7 @@ class LedgerWebApp:
         self._min_refresh_interval_sec = 2.0
         self._cache: OrderedDict[tuple[bool, str], tuple[float, dict[str, Any]]] = OrderedDict()
         self._lock = threading.Lock()
-        self._key_locks: dict[tuple[bool, str], threading.Lock] = {}
+        self._key_locks: weakref.WeakValueDictionary[tuple[bool, str], threading.Lock] = weakref.WeakValueDictionary()
 
     def _call_builder(self, period: str, demo: bool) -> dict[str, Any]:
         try:
@@ -1434,8 +1503,7 @@ class LedgerWebApp:
                 self._cache[cache_key] = (done_ts, report)
                 self._cache.move_to_end(cache_key)
                 while len(self._cache) > self._max_cache_entries:
-                    evicted_k, _ = self._cache.popitem(last=False)
-                    self._key_locks.pop(evicted_k, None)
+                    self._cache.popitem(last=False)
             return report
 
     def get_report(
@@ -1475,22 +1543,38 @@ class LedgerWebApp:
 
 def make_handler(app: LedgerWebApp) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
         def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_GET(self) -> None:
             host_hdr = str(self.headers.get("Host") or "").strip()
             if not host_hdr or not _is_allowed_lan_host(host_hdr):
                 self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden Host header")
                 return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            # Static UI shell must load so proxied or strict-mode browsers can enter their Bearer token.
+            if path in ("/", "/index.html"):
+                body = app.render_index_html().encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", body)
+                return
+
             if os.environ.get("LEDGER_ALLOW_WAN", "").strip() != "1":
                 tok = (
                     os.environ.get("LEDGER_EDGE_TOKEN", "").strip()
@@ -1501,47 +1585,39 @@ def make_handler(app: LedgerWebApp) -> type[BaseHTTPRequestHandler]:
                 has_proxy = any(str(self.headers.get(h) or "").strip() for h in proxy_hdrs)
                 cip = str(self.client_address[0]) if self.client_address else ""
                 is_direct_private = (not has_proxy) and (not cip or _is_private_lan_ip(cip))
-                if not is_direct_private:
-                    if tok:
-                        auth_hdr = str(self.headers.get("Authorization") or "").strip()
-                        alt_hdr = str(self.headers.get("X-SymHost-Token") or "").strip()
-                        provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else alt_hdr
-                        if not provided or not hmac.compare_digest(provided.encode("utf-8"), tok.encode("utf-8")):
-                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden: invalid token")
+                require_on_direct = os.environ.get("LEDGER_REQUIRE_TOKEN_ON_DIRECT_LAN", "").strip() == "1"
+                if tok and (require_on_direct or not is_direct_private):
+                    auth_hdr = str(self.headers.get("Authorization") or "").strip()
+                    alt_hdr = str(self.headers.get("X-SymHost-Token") or "").strip()
+                    provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else alt_hdr
+                    if not provided or not hmac.compare_digest(provided.encode("utf-8"), tok.encode("utf-8")):
+                        self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden: invalid token")
+                        return
+                elif not is_direct_private:
+                    if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray"):
+                        self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden external tunnel request")
+                        return
+                    allow_insecure = (
+                        os.environ.get("LEDGER_ALLOW_INSECURE_LAN", "").strip() == "1"
+                        or os.environ.get("AITOWN_ALLOW_INSECURE_LAN", "").strip() == "1"
+                    )
+                    if has_proxy:
+                        if not allow_insecure:
+                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden proxied request without token")
                             return
-                    else:
-                        if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray"):
-                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden external tunnel request")
-                            return
-                        allow_insecure = (
-                            os.environ.get("LEDGER_ALLOW_INSECURE_LAN", "").strip() == "1"
-                            or os.environ.get("AITOWN_ALLOW_INSECURE_LAN", "").strip() == "1"
-                        )
-                        if has_proxy:
-                            if not allow_insecure:
-                                self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden proxied request without token")
-                                return
-                            xff = str(self.headers.get("X-Forwarded-For") or "").strip()
-                            if xff:
-                                hops = [h.strip() for h in xff.split(",") if h.strip()]
-                                if not hops or not all(_is_private_lan_ip(h) for h in hops):
-                                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
-                                    return
-                            xreal = str(self.headers.get("X-Real-IP") or "").strip()
-                            if xreal and not _is_private_lan_ip(xreal):
+                        xff = str(self.headers.get("X-Forwarded-For") or "").strip()
+                        if xff:
+                            hops = [h.strip() for h in xff.split(",") if h.strip()]
+                            if not hops or not all(_is_private_lan_ip(h) for h in hops):
                                 self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
                                 return
-                        if cip and not _is_private_lan_ip(cip):
-                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden non-LAN client")
+                        xreal = str(self.headers.get("X-Real-IP") or "").strip()
+                        if xreal and not _is_private_lan_ip(xreal):
+                            self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden forwarded client")
                             return
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path
-            qs = urllib.parse.parse_qs(parsed.query)
-
-            if path in ("/", "/index.html"):
-                body = app.render_index_html().encode("utf-8")
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", body)
-                return
+                    if cip and not _is_private_lan_ip(cip):
+                        self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden non-LAN client")
+                        return
 
             if path == "/api/health":
                 payload = json.dumps({"ok": True, "service": "ai-token-ledger"}).encode("utf-8")

@@ -226,16 +226,26 @@ class TestEdgeHubSecurityAndChunkInvariants(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             for k in ("FLEET_AGENT_TOKEN", "AITOWN_EDGE_TOKEN", "SYMHOST_EDGE_TOKEN", "AITOWN_ALLOW_INSECURE_LAN", "AITOWN_TRUST_LAN_SUBNETS"):
                 os.environ.pop(k, None)
-            # Zero-token mode allows direct unproxied loopback & RFC1918 TCP peers, rejects proxy headers & public IPs
+            # Zero-token default fails closed on non-loopback LAN peers, allows direct loopback, rejects proxy headers & public IPs
             self.assertTrue(fleet_agent._is_authorized_agent_request({}, "127.0.0.1"))
-            self.assertTrue(fleet_agent._is_authorized_agent_request({}, _LAN_CLIENT_IP))
-            self.assertTrue(fleet_agent._is_authorized_agent_request({}, _LAN_10_IP))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({}, _LAN_CLIENT_IP))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({}, _LAN_10_IP))
             self.assertFalse(fleet_agent._is_authorized_agent_request({}, "8.8.8.8"))
             self.assertFalse(fleet_agent._is_authorized_agent_request({"X-Forwarded-For": "127.0.0.1"}, "127.0.0.1"))
             self.assertFalse(fleet_agent._is_authorized_agent_request({"X-Forwarded-For": _LAN_CLIENT_IP}, _LAN_CLIENT_IP))
             self.assertFalse(fleet_agent._is_authorized_agent_request({"Forwarded": "for=127.0.0.1"}, "127.0.0.1"))
             self.assertFalse(fleet_agent._is_authorized_agent_request({"Via": "1.1 proxy"}, "127.0.0.1"))
             self.assertEqual(fleet_server._agent_auth_headers(), {})
+        with patch.dict(os.environ, {"AITOWN_ALLOW_INSECURE_LAN": "1"}, clear=False):
+            for k in ("FLEET_AGENT_TOKEN", "AITOWN_EDGE_TOKEN", "SYMHOST_EDGE_TOKEN", "AITOWN_TRUST_LAN_SUBNETS"):
+                os.environ.pop(k, None)
+            # Explicit opt-in permits direct unproxied RFC1918 LAN peers while still rejecting proxy headers & public IPs
+            self.assertTrue(fleet_agent._is_authorized_agent_request({}, "127.0.0.1"))
+            self.assertTrue(fleet_agent._is_authorized_agent_request({}, _LAN_CLIENT_IP))
+            self.assertTrue(fleet_agent._is_authorized_agent_request({}, _LAN_10_IP))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({}, "8.8.8.8"))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({"X-Forwarded-For": _LAN_CLIENT_IP}, _LAN_CLIENT_IP))
+            self.assertFalse(fleet_agent._is_authorized_agent_request({"Via": "1.1 proxy"}, "127.0.0.1"))
         with patch.dict(os.environ, {"FLEET_AGENT_TOKEN": "tok-abc"}, clear=False):
             self.assertFalse(fleet_agent._is_authorized_agent_request({}, "127.0.0.1"))
             self.assertFalse(fleet_agent._is_authorized_agent_request({}, _LAN_CLIENT_IP))
@@ -570,9 +580,16 @@ class TestThreeWayPcNasMacEndToEnd(unittest.TestCase):
                     hw_payload: dict,
                 ) -> dict:
                     # 1. Push simulated hardware heartbeat + raw transcripts
-                    edge_sync.hub_request(
-                        hub.base_url, "/api/edge/heartbeat", method="POST", payload=hw_payload, token="lan-token-888"
-                    )
+                    # Allow RFC 5737 TEST-NET fixture IP inside this test only (production rejects non-LAN IPs).
+                    _orig_is_private = edge_hub.is_private_lan_ip
+                    with patch.object(
+                        edge_hub,
+                        "is_private_lan_ip",
+                        side_effect=lambda ip, allow_cgnat=None: ip == "192.0.2.11" or _orig_is_private(ip, allow_cgnat=allow_cgnat),
+                    ):
+                        edge_sync.hub_request(
+                            hub.base_url, "/api/edge/heartbeat", method="POST", payload=hw_payload, token="lan-token-888"
+                        )
                     ag_brain = ag_home / "brain" if (ag_home / "brain").is_dir() else ag_home
                     t_map = edge_sync.discover_local_transcript_files(
                         ag_dirs=[ag_brain], claude_dir=cc_home, codex_dir=cx_home

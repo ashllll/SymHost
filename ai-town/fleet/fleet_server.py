@@ -24,6 +24,11 @@ from pathlib import Path
 
 import fleet_agent
 
+_WEB_CONSOLE_DIR = Path(__file__).resolve().parent.parent / "web-console"
+if str(_WEB_CONSOLE_DIR) not in sys.path:
+    sys.path.insert(0, str(_WEB_CONSOLE_DIR))
+import edge_hub  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 DEFAULT_CONFIG_PATHS = [
@@ -334,20 +339,37 @@ CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' d
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def log_message(self, *a) -> None:
         pass
 
     def send(self, code: int, body: bytes, ctype: str) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def do_GET(self) -> None:
+        host_hdr = str(self.headers.get("Host") or "").strip()
+        if not host_hdr or not edge_hub.is_allowed_lan_host(host_hdr):
+            return self.send(403, b"forbidden host", "text/plain")
+        tok = (
+            os.environ.get("FLEET_SERVER_TOKEN", "").strip()
+            or os.environ.get("FLEET_AGENT_TOKEN", "").strip()
+            or os.environ.get("AITOWN_EDGE_TOKEN", "").strip()
+            or os.environ.get("SYMHOST_EDGE_TOKEN", "").strip()
+        )
+        cip = str(self.client_address[0]) if self.client_address else ""
+        if not edge_hub.is_authorized_edge_request(self.headers, cip, tok):
+            return self.send(403, b"forbidden", "text/plain")
         p = self.path.split("?")[0]
         if p == "/api/fleet":
             return self.send(200, json.dumps(FLEET.data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
@@ -361,5 +383,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         PORT = int(sys.argv[1])
+    BIND_HOST = os.environ.get("FLEET_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
     threading.Thread(target=FLEET.loop, daemon=True).start()
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    ThreadingHTTPServer((BIND_HOST, PORT), Handler).serve_forever()

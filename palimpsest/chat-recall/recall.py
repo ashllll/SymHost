@@ -1707,7 +1707,7 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
         )::text
         FROM messages m
         JOIN raw_events r ON r.id = m.raw_event_id
-        WHERE m.id > {last_max_id}
+        WHERE m.id > {int(last_max_id)}
           AND m.speaker_type IN ('human', 'assistant')
           AND m.authorship_kind NOT IN (
               'agent_task_brief', 'system', 'tool',
@@ -1716,6 +1716,7 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
           AND length(trim(m.content_text)) >= 2
         ORDER BY m.id ASC
     """
+    proc = None
     try:
         popen_kw: dict[str, Any] = {}
         if sys.platform == "win32":
@@ -1732,10 +1733,12 @@ def sync_palimpsest_pg(conn: sqlite3.Connection, force: bool = False) -> dict:
         )
         out_text, err = proc.communicate(input=sql.strip() + ";\n", timeout=120)
     except Exception as exc:
-        try:
-            proc.kill()  # type: ignore[possibly-undefined]
-        except Exception:
-            pass
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         stats["skipped"] = f"psql_exec_failed:{exc}"
         return stats
 

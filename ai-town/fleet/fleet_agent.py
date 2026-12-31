@@ -598,9 +598,11 @@ def _is_authorized_agent_request(headers, client_ip: str) -> bool:
         return False
     if any(str(headers.get(h) or "").strip() for h in _PROXY_FORWARD_HEADERS):
         return False
-    if _is_lan_client(client_ip):
+    if _is_loopback_client(client_ip):
         return True
     if _is_trusted_subnet_client(client_ip):
+        return True
+    if os.environ.get("AITOWN_ALLOW_INSECURE_LAN", "").strip() == "1" and _is_lan_client(client_ip):
         return True
     return False
 
