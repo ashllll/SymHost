@@ -1,0 +1,18 @@
+{
+  "schema": "delivery-gate.variant-rules.v1",
+  "rules": [
+    {
+      "id": "NAS_DF_HIDES_BINDS",
+      "severity": "P1",
+      "languages": [
+        "python"
+      ],
+      "extensions": [
+        ".py"
+      ],
+      "pattern": "\\[[\"']df[\"'],\\s*[\"']-B1[\"'],\\s*[\"']-P[\"']\\]",
+      "message": "Default df hides duplicate bind targets.",
+      "fix_hint": "Use volume_rows() to enumerate NAS mounts with df -a."
+    }
+  ]
+}

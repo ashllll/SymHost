@@ -88,6 +88,24 @@ def _bind_placeholder_mounts() -> set[str]:
     return placeholders
 
 
+def volume_rows():
+    # GNU df otherwise hides some bind targets when the same disk also hosts the app.
+    try:
+        lines = subprocess.run(["df", "-a", "-B1", "-P"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for line in lines.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 6 or not re.fullmatch(r"/(?:volume|vol)\d+|/", parts[5]):
+            continue
+        try:
+            total, used, avail = map(int, parts[1:4])
+        except ValueError:  # Inaccessible or pseudo filesystems report dashes.
+            continue
+        mnt = parts[5]
+        yield (0 if mnt != "/" else 1, mnt, parts[0], total, used, avail)
+
+
 def main() -> None:
     d1, c1, n1, t1 = diskstats(), cpu(), net(), time.time()
     time.sleep(1)
@@ -129,27 +147,16 @@ def main() -> None:
     vols = []
     seen_vol_keys = set()
     placeholder_mounts = _bind_placeholder_mounts()
-    df_lines = subprocess.run(["df", "-B1", "-P"], capture_output=True, text=True).stdout.splitlines()[1:]
     # Process real /volN /volumeN mounts before '/' so container rootfs overlay doesn't shadow host volumes,
     # and skip bind-mounted placeholder folders whose st_dev duplicates an existing mount or host rootfs.
-    parsed_df = []
     root_st_dev = None
     try:
         root_st_dev = os.stat("/").st_dev
     except OSError:
         pass
-    for line in df_lines:
-        p = line.split()
-        if len(p) < 6:
-            continue
-        src, total, used, avail, mnt = p[0], int(p[1]), int(p[2]), int(p[3]), p[5]
-        if not (re.match(r"^/(volume\d+|vol\d+)$", mnt) or mnt == "/"):
-            continue
+    for _, mnt, src, total, used, avail in sorted(volume_rows()):
         if mnt in placeholder_mounts:
             continue
-        parsed_df.append((0 if mnt != "/" else 1, mnt, src, total, used, avail))
-
-    for _, mnt, src, total, used, avail in sorted(parsed_df):
         if total <= 0:
             continue
         st_dev = None

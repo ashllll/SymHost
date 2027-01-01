@@ -9,6 +9,17 @@
 </head>
 <body>
 
+<dialog id="viewLogin" aria-labelledby="viewTitle">
+  <form id="viewForm">
+    <h2 id="viewTitle">查看小镇详情</h2>
+    <p>只读访问会话、项目、排班和设备详情。此浏览器会记住授权，直至退出或密钥更换。仅在可信设备和网络上登录。</p>
+    <label for="viewKey">查看密钥</label>
+    <input id="viewKey" type="password" required maxlength="128" autocomplete="current-password" autofocus>
+    <p id="viewError" role="alert" hidden></p>
+    <div><button type="button" class="btn btn-secondary" id="viewCancel">取消</button>
+      <button class="btn btn-primary" id="viewSubmit">登录</button></div>
+  </form>
+</dialog>
 <header class="nav" id="topbar">
   <div class="nav-in">
     <div class="brand">
@@ -17,6 +28,7 @@
     </div>
 
     <nav class="tabs" id="mainNav" aria-label="主视图">
+      <button class="tab" id="watchTab" data-nav="watch" type="button" hidden>内网看护</button>
       <button class="tab is-on" data-nav="overview" type="button">总览</button>
       <button class="tab" data-nav="work" type="button">会话与预览</button>
       <button class="tab" data-nav="matrix" type="button">能力与项目</button>
@@ -31,11 +43,36 @@
         <span>搜索服务与端口 · /</span>
       </button>
       <div class="hub-wrap" id="hubCapsule"></div>
+      <button id="viewLogout" class="more-link" type="button" hidden>退出只读</button>
     </div>
   </div>
 </header>
 
 <main class="page" id="viewport">
+  <section id="view-watch" class="view-pane" hidden>
+    <div class="watch-title">
+      <div><h1>内网看护</h1><p id="watchTime" role="status">正在读取探测结果…</p></div>
+      <button class="more-link" id="watchRefresh" type="button">刷新状态</button>
+    </div>
+    <p id="watchError" role="alert" hidden></p>
+    <div id="watchNodes"></div>
+    <div class="watch-columns">
+      <section class="panel">
+        <div class="watch-tools">
+          <h2>局域网服务</h2>
+          <div class="watch-filter"><button aria-pressed="true" id="allServices">全部</button><button aria-pressed="false" id="onlyIssues">异常</button></div>
+          <input type="search" id="watchSearch" aria-label="筛选服务" placeholder="搜索服务">
+        </div>
+        <div id="watchServices"></div>
+      </section>
+      <section class="panel">
+        <h2>故障与恢复</h2>
+        <p class="watch-note">近 7 天 · 从启用时开始记录</p>
+        <div id="watchEvents"></div>
+      </section>
+    </div>
+    <p class="watch-note">服务状态来自内网导航的网页、端口和健康检查。Agent 显示 Orca 识别的客户端，DSH 插件显示配置状态，均不代表模型已登录。</p>
+  </section>
   <!-- 视图 1：总览 -->
   <div class="view-pane" id="view-overview">
     <div class="stack">

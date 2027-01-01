@@ -24,6 +24,8 @@ import secrets
 import shutil
 import signal
 import socket
+import subprocess
+from datetime import datetime
 import sqlite3
 import sys
 import tempfile
@@ -625,6 +627,77 @@ def _save_sqlite_memo_disk(cache_key: str, mtime: float, snap_size: int, snap_sh
         pass
 
 
+_watch = {}
+
+
+def watch_snapshot() -> dict:
+    """Project only aggregate counts. A missing CLI is distinct from an empty schedule."""
+    result = {"sample": int(time.time())}
+    root = Path.home() / ".agents"
+
+    def run(*args):
+        return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=5,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    try:
+        health = json.loads((root / ".local-sync-state.json").read_bytes())["lastSyncHealth"]
+        if not isinstance(health["ts"], str) or type(health["ok"]) is not bool:
+            raise ValueError("invalid sync receipt")
+        result["synced"] = int(datetime.fromisoformat(health["ts"].replace("Z", "+00:00")).timestamp())
+        result["sync"] = health["ok"] is True
+        result["revision"] = run("git", "-C", str(root), "rev-parse", "--short=8", "HEAD").decode().strip()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    try:
+        profile = Path.home() / ".dsh" / "profiles" / "desktop" / "package.json"
+        bundles = json.loads(profile.read_bytes())["dsh"]["profile"]["bundles"]
+        result["go"] = "dsh-opencode-go" in bundles
+        result["subscription"] = "dsh-codex-subscription" in bundles
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    cli = shutil.which("orca.exe" if os.name == "nt" else "orca")
+    if not cli:
+        return result
+    for key, command in (("agents", ["agent", "installed"]), ("live", ["agent", "list"]),
+                         ("bots", ["bot", "list"]), ("automations", ["automations", "list"]),
+                         ("runs", ["automations", "runs", "--limit", "20"])):
+        try:
+            data = json.loads(run(cli, *command, "--environment", "local", "--json"))["result"]
+            rows = data["agents" if key == "live" else key]
+            if not isinstance(rows, list) or not all(isinstance(a, dict) for a in rows):
+                continue
+            if key == "agents":
+                result["agents"] = [a["id"] for a in rows if a.get("id") in ("codex", "dsh", "claude")]
+            elif key == "live":
+                result["active"] = sum(a["state"] in ("busy", "running", "working") for a in rows)
+            elif key == "bots":
+                result["bots"] = sum(not a.get("server") for a in rows)
+            elif key == "automations":
+                result["automation"] = len(rows)
+                result["enabled"] = sum(a.get("enabled") is True for a in rows)
+            else:
+                result["runs"] = len(rows)
+                result["failed"] = sum(a.get("status") in ("failed", "dispatch_failed", "error", "timed_out") for a in rows)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            continue
+    return result
+
+
+def _sample_watch():
+    global _watch
+    try:
+        _watch = watch_snapshot()
+    except Exception:
+        # Monitoring failures must never interrupt transcript or recall sync.
+        _watch = {}
+
+
+def _watch_loop():
+    while not _STOP_EVENT.is_set():
+        _sample_watch()
+        _STOP_EVENT.wait(60)
+
+
 def push_heartbeat(
     hub_url: str,
     host_id: str,
@@ -687,6 +760,8 @@ def push_heartbeat(
             except OSError:
                 continue
 
+    if _watch:
+        snap["watch"] = _watch
     payload = {
         "host_id": host_id,
         "name": host_name or snap.get("host") or host_id,
@@ -1117,6 +1192,7 @@ def main() -> int:
                 _safe_write(msg)
                 _append_bounded_log(args.log_file, f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
                 return 0
+            _sample_watch()
             res = run_edge_cycle(
                 args.hub,
                 host_id,
@@ -1140,6 +1216,7 @@ def main() -> int:
         if not got_lock:
             _safe_write("[edge_sync] 已有另一个守护实例在运行，退出当前重复进程。", err=True)
             return 0
+        threading.Thread(target=_watch_loop, daemon=True).start()
         interval = max(5, int(args.interval))
         start_msg = f"[edge_sync] 已启动守护同步: host_id={host_id} -> {args.hub} (每 {interval}s)"
         _safe_write(start_msg)

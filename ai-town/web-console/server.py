@@ -37,6 +37,7 @@ if str(FLEET_DIR) not in sys.path:
 
 import crew as C  # noqa: E402
 import edge_hub  # noqa: E402
+import watch  # noqa: E402
 import zones as Z  # noqa: E402
 try:
     import fleet_agent  # noqa: E402
@@ -55,6 +56,9 @@ EDGE_TOKEN = os.environ.get("AITOWN_EDGE_TOKEN", "").strip()
 EDGE_HEARTBEATS = edge_hub.EdgeHeartbeatStore(CACHE_DIR / "edge_heartbeats.json")
 EDGE_MIRRORS = edge_hub.EdgeMirrorStore(MIRRORS_ROOT)
 RECALL_HUB = edge_hub.RecallHubStore(RECALL_HUB_DB)
+WATCH_URL = os.getenv("AITOWN_PORTAL_URL", "").strip()
+VIEWERS = watch.Viewers(os.getenv("AITOWN_VIEW_KEY_SHA256", ""), CACHE_DIR / "viewer-sessions")
+BOARD = watch.Board(CACHE_DIR / "watch-history.json")
 LAST_SEEN = CACHE_DIR / "last_seen.json"
 CATALOG = HERE / "catalog.json" if (HERE / "catalog.json").is_file() else (HERE / "catalog.example.json")
 NOPROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1306,7 +1310,9 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
     def end_headers(self) -> None:
-        self.send_header("Cache-Control", "no-cache")
+        private = self.path.startswith("/api/") or self.path.split("?")[0] in ("/", "/index.html")
+        self.send_header("Cache-Control", "no-store" if private else "no-cache")
+        self.send_header("Referrer-Policy", "same-origin")
         super().end_headers()
 
     def send_raw(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8") -> None:
@@ -1354,6 +1360,19 @@ class Handler(SimpleHTTPRequestHandler):
             return False
         return True
 
+    def _viewer_source(self) -> bool:
+        return bool(EDGE_TOKEN and WATCH_URL and VIEWERS.digest and
+                    watch.trusted_source(self.headers, self.client_address[0], "AITOWN_VIEW"))
+
+    def _viewer_origin(self) -> bool:
+        return self._viewer_source() and edge_hub.is_same_origin_browser_write(self.headers)
+
+    def _read_access(self, path):
+        session = self.headers.get("X-Town-View", "")
+        if session and self._viewer_origin() and VIEWERS.permits(session, path):
+            return True
+        return self._check_edge_auth(allow_cookie=True)
+
     def _check_edge_auth(self, *, is_mutation: bool = False, allow_cookie: bool = False) -> bool:
         if not self._check_host_header():
             return False
@@ -1395,6 +1414,24 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.split("?")[0]
+        if path in ("/api/view/login", "/api/view/logout"):
+            if not self._check_host_header():
+                return
+            if not self._viewer_origin() or not self.headers.get("Origin"):
+                return self.send_raw(403, b'{"ok":false}')
+            payload = self._read_json_body(512)
+            if payload is None:
+                return
+            try:
+                if path == "/api/view/logout":
+                    VIEWERS.logout(self.headers.get("X-Town-View", ""))
+                    return self.send_json({"ok": True})
+                session = VIEWERS.login(payload.get("key"))
+            except OSError:
+                return self.send_raw(503, b'{"ok":false}')
+            if not session:
+                return self.send_raw(403, b'{"ok":false}')
+            return self.send_json({"session": session})
         if path in ("/api/edge/heartbeat", "/api/edge/mirror-sync", "/api/edge/mirror-prune", "/api/hub/recall/push"):
             if not self._check_edge_auth(is_mutation=True):
                 return
@@ -1474,6 +1511,20 @@ class Handler(SimpleHTTPRequestHandler):
         if not self._check_host_header():
             return
         path = self.path.split("?")[0]
+        if path in ("/api/watch", "/api/watch/summary") and WATCH_URL:
+            if not (EDGE_TOKEN and watch.allowed(self.headers, self.client_address[0])) and not self._viewer_origin() and not self._read_access(path):
+                return
+            with live_lock:
+                hardware = (live.get("data") or {}).get("hw") or {}
+            nas = [watch.nas_summary(hardware.get(h["id"])) for h in HOSTS
+                   if (h.get("kind") or "").startswith("nas")]
+            entries = [EDGE_HEARTBEATS.get(key) for key in EDGE_HEARTBEATS.list_ids()]
+            board = {
+                **BOARD.public(), "nas": nas, "now": int(time.time()), "ttl": int(edge_hub.HEARTBEAT_TTL_SEC),
+                "machines": [watch.machine(entry) for entry in entries
+                             if entry and entry["kind"] in ("mac", "windows", "gpu")],
+            }
+            return self.send_json(watch.summary(board) if path == "/api/watch/summary" else board)
         if path in ("/api/edge/mirror-manifest", "/api/hub/recall/pull"):
             if not self._check_edge_auth():
                 return
@@ -1498,6 +1549,12 @@ class Handler(SimpleHTTPRequestHandler):
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             q_tok = (qs.get("token") or [""])[0].strip()
             body_html = self.resolve_index_bytes()
+            if WATCH_URL:
+                member = not EDGE_TOKEN or hmac.compare_digest(
+                    self._extract_cookie_token().encode(), EDGE_TOKEN.encode())
+                mode = b"member" if member else b"guest"
+                login = b' data-login="enabled"' if self._viewer_source() else b""
+                body_html = body_html.replace(b"<body>", b'<body data-watch="' + mode + b'"' + login + b'>', 1)
             if EDGE_TOKEN and q_tok and hmac.compare_digest(q_tok.encode("utf-8"), EDGE_TOKEN.encode("utf-8")):
                 self.send_response(302)
                 self.send_header("Set-Cookie", f"symhost_edge_tok={urllib.parse.quote(q_tok)}; Path=/; HttpOnly; SameSite=Strict")
@@ -1509,11 +1566,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_raw(200, body_html, "text/html; charset=utf-8")
 
         if HUB_GET.match(path):
-            if not self._check_edge_auth(allow_cookie=True):
+            if not self._read_access(path):
                 return
             return self.send_raw(*hub_call("GET", path))
 
-        if path.startswith("/api/") and not self._check_edge_auth(allow_cookie=True):
+        if path.startswith("/api/") and not self._read_access(path):
             return
 
         if path in ("/api/tickets", "/api/capabilities", "/api/projects", "/api/schedule"):
@@ -1588,6 +1645,8 @@ if __name__ == "__main__":
         collect_world_once()
     except Exception as init_err:
         print("initial collect warning:", init_err, flush=True)
+    if WATCH_URL:
+        threading.Thread(target=BOARD.run, args=(WATCH_URL,), daemon=True).start()
     threading.Thread(target=skill_loop, daemon=True).start()
     threading.Thread(target=lambda: collect_local_usage(14), daemon=True).start()
     threading.Thread(target=world_loop, daemon=True).start()

@@ -110,10 +110,62 @@ const setHTML = (el, html) => {
     fixCase(el);
   }
 };
+const loginEnabled = document.body.dataset.login === 'enabled';
+let viewerSession = null;
+if (loginEnabled && document.body.dataset.watch === 'guest') {
+  try { viewerSession = localStorage.getItem('town.viewer'); } catch { /* Storage blocked, keep guest view. */ }
+}
+window.addEventListener('storage', ev => {
+  if (viewerSession && (ev.key === 'town.viewer' || ev.key === null)) location.reload();
+});
+if (viewerSession) document.body.dataset.watch = 'viewer';
+const viewHeaders = viewerSession ? {'X-Town-View':viewerSession} : {};
+
+function leaveViewer() {
+  localStorage.removeItem('town.viewer');
+  location.replace('/#watch');
+  location.reload();
+}
+
+function setupViewer() {
+  const dialog = $('#viewLogin');
+  const input = $('#viewKey');
+  const error = $('#viewError');
+  const open = $('#lockedConsole');
+  open.textContent = '查看详情';
+  open.onclick = () => { error.hidden = true; dialog.showModal(); };
+  dialog.onclose = () => { input.value = ''; };
+  $('#viewCancel').onclick = () => dialog.close();
+  $('#viewForm').onsubmit = async ev => {
+    ev.preventDefault();
+    const submit = $('#viewSubmit');
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const response = await fetch('/api/view/login', {
+        method:'POST', headers:{'Content-Type':'application/json'}, credentials:'omit',
+        body:JSON.stringify({key:input.value.trim()}), signal:AbortSignal.timeout(8000)
+      });
+      input.value = '';
+      if (!response.ok) throw Error('denied');
+      const {session} = await response.json();
+      if (!session) throw Error('denied');
+      localStorage.setItem('town.viewer', session);
+      location.replace('/#overview');
+      location.reload();
+    } catch (err) {
+      error.hidden = false;
+      error.textContent = err.message === 'denied' ? '密钥不正确或当前来源未获准。' : '连接失败，请检查网络和浏览器存储。';
+      input.focus();
+    } finally { submit.disabled = false; }
+  };
+}
+
 const fetchJSON = (url) =>
-  fetch(url, { cache: 'no-store' })
+  fetch(url, { cache: 'no-store', headers: viewHeaders })
     .then(async (r) => {
       if (r.status === 401 || r.status === 403) {
+        if (viewerSession) leaveViewer();
         state.authRequired = true;
         return null;
       }
@@ -262,7 +314,9 @@ function syncInfraSeg() {
   pill.style.transform = `translateX(${active.offsetLeft - 3}px)`;
 }
 
+const watchMode = document.body.dataset.watch;
 const VIEW_ALIASES = {
+  ...(watchMode ? { watch: 'watch' } : {}),
   overview: 'overview',
   town: 'overview',
   work: 'work',
@@ -276,12 +330,12 @@ const VIEW_ALIASES = {
 };
 
 function switchView(rawView, pushHash = true) {
-  const v = VIEW_ALIASES[rawView] || 'overview';
+  const v = watchMode === 'guest' ? 'watch' : VIEW_ALIASES[rawView] || 'overview';
   state.view = v;
   $$('#mainNav .tab').forEach((b) => b.classList.toggle('is-on', b.dataset.nav === v));
   syncNavIndicator();
 
-  for (const id of ['overview', 'work', 'matrix', 'schedule', 'infra']) {
+  for (const id of ['watch', 'overview', 'work', 'matrix', 'schedule', 'infra']) {
     const pane = $('#view-' + id);
     if (pane) {
       const entering = pane.hidden && id === v;
@@ -295,7 +349,8 @@ function switchView(rawView, pushHash = true) {
     }
   }
 
-  if (v === 'overview') renderOverview();
+  if (v === 'watch') refreshWatch();
+  else if (v === 'overview') renderOverview();
   else if (v === 'work') renderWork();
   else if (v === 'matrix') renderMatrix();
   else if (v === 'schedule') renderSchedule();
@@ -1656,6 +1711,7 @@ function dispatchAction(spec) {
 }
 
 async function execHubOp(spec) {
+  if (viewerSession) return;
   const [op, a, b, c] = spec.split(':');
   let path = op,
     body = {};
@@ -1858,7 +1914,8 @@ window.addEventListener('keydown', (e) => {
     $('#lightbox').hidden = true;
   } else if (e.key === '/' && !e.target.closest('input, textarea')) {
     e.preventDefault();
-    openSpotlight();
+    if (state.view === 'watch') $('#watchSearch').focus();
+    else openSpotlight();
   } else if (state.view === 'infra' && state.infraMode === 'stage' && !e.target.closest('input, textarea')) {
     if (e.key === 'ArrowRight' && state.infraIdx < NODE_ORDER.length - 1) {
       state.infraIdx++;
@@ -1891,6 +1948,103 @@ function tickFans() {
   }
   requestAnimationFrame(tickFans);
 }
+
+let watchData, watchPending;
+const metric = n => n ?? '—';
+const flags = {codex:'Codex', dsh:'DSH', claude:'Claude'};
+
+function renderServices() {
+  if (!watchData) return;
+  const {services, stale} = watchData;
+  const issues = services.filter(s => stale || s.ok !== true);
+  const only = $('#onlyIssues').ariaPressed === 'true';
+  $('#allServices').textContent = '全部 ' + services.length;
+  $('#onlyIssues').textContent = '需关注 ' + issues.length;
+  const query = $('#watchSearch').value.trim().toLowerCase();
+  const rows = (only ? issues : services).filter(s => s.name.toLowerCase().includes(query));
+  setHTML($('#watchServices'), rows.map(s => {
+    const label = stale ? '已过期' : s.ok == null ? '未知' : s.ok ? '正常' : '异常';
+    const url = safeHref(s.url);
+    return `<div class="watch-row"><span class="watch-status ${label === '正常' ? '' : 'issue'}">${label}</span>
+      <span>${esc(s.name)}</span><small>${stale || s.ms == null ? '—' : s.ms+' ms'}</small>
+      ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" aria-label="打开${esc(s.name)}">打开 ↗</a>` : '<small>仅监测</small>'}</div>`;
+  }).join('') || `<p class="watch-empty">${query ? '没有匹配的服务' : stale ? '等待导航服务返回数据' : '当前没有异常'}</p>`);
+}
+
+function renderNas(n, now) {
+  const up = n.seen && now - n.seen <= 60;
+  const fraction = (used,total) => used == null || !total ? '—' : fmtBytes(used)+' / '+fmtBytes(total);
+  const duration = n.uptime == null ? '—' : Math.floor(n.uptime/86400)+' 天 '+Math.floor(n.uptime/3600)%24+' 小时';
+  return `<article class="panel watch-machine">
+    <div class="watch-summary"><div class="watch-nas" aria-hidden="true">${nasMiniChassisHTML('',4)}</div>
+      <div><h2>NAS</h2><span class="watch-status ${up?'':'issue'}">${up?'在线':'采集超时'}</span> <small>${ago(n.seen*1000)}</small></div></div>
+    ${up ? `<dl>
+      <dt>处理器</dt><dd>${n.cpu == null?'—':n.cpu+'%'}</dd>
+      <dt>内存</dt><dd>${fraction(n.mem_used,n.mem_total)}</dd>
+      <dt>存储</dt><dd>${fraction(n.used,n.total)} <small>${n.volumes} 个数据卷</small></dd>
+      <dt>已运行</dt><dd>${duration}</dd>
+    </dl>` : '<p class="watch-note">暂无最新数据，请检查 NAS 的硬件采集。</p>'}
+  </article>`;
+}
+
+function renderWatch(data) {
+  watchData = data;
+  const {machines, services, events, checked, now, ttl, stale, nas=[]} = data;
+  const online = machines.filter(m => now - m.seen <= ttl);
+  const versions = new Set(online.map(m => m.revision).filter(Boolean));
+  const ok = services.filter(s => s.ok).length;
+  const summary = stale ? '服务数据已过期' : `${ok} / ${services.length} 项服务正常`;
+  if (watchMode === 'guest') $('#topPulse').textContent = '局域网只读';
+  $('#watchTime').textContent = `${summary} · ${online.length + nas.filter(n => n.seen && now - n.seen <= 60).length} / ${machines.length + nas.length} 台设备在线 · 探测于 ${dayHm(checked*1000)}`;
+  $('#watchError').hidden = !stale;
+  $('#watchError').textContent = stale ? '内网导航未返回最新探测结果，请检查导航服务。' : '';
+  setHTML($('#watchNodes'), [...machines].sort((a,b) => a.kind.localeCompare(b.kind)).map(m => {
+    const mac = m.kind === 'mac';
+    const up = online.includes(m);
+    const fresh = up && m.sample && now - m.sample <= ttl;
+    const syncOk = fresh && m.sync && now - m.synced < 900 && versions.size === 1 && m.revision;
+    const sync = !fresh || m.sync == null ? '未采集' : !m.sync ? '同步失败' : now - m.synced >= 900 ? '同步过期' : !m.revision ? '版本未知' : versions.size > 1 ? '版本不一致' : '同步正常';
+    const agents = m.agents?.map(a => flags[a]).join('、');
+    const plugins = [m.subscription && 'Codex 订阅', m.go && 'OpenCode Go'].filter(Boolean).join('、');
+    const jobs = m.automation == null ? '未采集' : m.automation ? `${metric(m.enabled)} / ${m.automation} 已启用` : '未设置';
+    const runs = m.runs ? `近 ${m.runs} 次调度 · ${metric(m.failed)} 次失败` : '';
+    return `<article class="panel watch-machine">
+      <div class="watch-summary"><img alt="" src="/v3/assets/${mac?'mac-studio':'rtx5090'}.webp">
+        <div><h2>${mac?'Mac':'Windows PC'}</h2><span class="watch-status ${up?'':'issue'}">${up?'在线':'心跳超时'}</span> <small>${ago(m.seen*1000)}</small></div></div>
+      ${fresh ? `<dl>
+        <dt>Agent</dt><dd>${esc(agents || (m.agents ? '未检测到' : '未采集'))} · ${metric(m.active)} 活跃 · ${metric(m.bots)} 个 Bot</dd>
+        <dt>DSH 插件</dt><dd>${esc(plugins || '未检测到')}</dd>
+        <dt>规则同步</dt><dd class="${syncOk?'':'issue'}">${sync} · ${esc(metric(m.revision))} · ${ago(m.synced*1000)}</dd>
+        <dt>自动化</dt><dd>${jobs}${runs ? `<small class="${m.failed?'issue':''}">${runs}</small>` : ''}</dd>
+      </dl>` : '<p class="watch-note">暂缺最新状态，请检查工作站的 SymHost 同步任务。</p>'}
+    </article>`;
+  }).join('') + nas.map(n => renderNas(n, now)).join('') || '<p class="watch-note">等待工作站上报心跳</p>');
+  renderServices();
+  setHTML($('#watchEvents'), events.map(e => `<div class="watch-event"><span class="watch-status ${e.ok?'':'issue'}">${e.ok?'恢复':'异常'}</span> ${esc(e.name)}<small>${dayHm(e.at*1000)}</small></div>`).join('') ||
+    '<p class="watch-empty">暂无故障或恢复记录</p>');
+}
+
+function refreshWatch() {
+  if (watchPending) return watchPending;
+  $('#watchRefresh').disabled = true;
+  watchPending = fetch('/api/watch', {cache:'no-store', signal:AbortSignal.timeout(8000)})
+    .then(r => { if (!r.ok) throw Error(String(r.status)); return r.json(); })
+    .then(renderWatch).catch(err => {
+      $('#watchError').hidden = false;
+      $('#watchError').textContent = err.message === '403' ? '请从可信内网直接访问，或使用总控台令牌。' : '暂时无法读取状态，请稍后刷新。';
+      $('#watchTime').textContent = '状态不可用';
+      for (const id of ['watchNodes','watchServices','watchEvents']) $('#'+id).replaceChildren();
+      watchData = null;
+    }).finally(() => { watchPending = null; $('#watchRefresh').disabled = false; });
+  return watchPending;
+}
+$('#watchRefresh').onclick = refreshWatch;
+$('#watchSearch').oninput = renderServices;
+for (const button of $$('.watch-filter button')) button.onclick = () => {
+  for (const el of $$('.watch-filter button')) el.ariaPressed = String(el === button);
+  renderServices();
+};
+
 
 async function loadAllData() {
   const [town, live, tickets, caps, projects, schedule, usage] = await Promise.all([
@@ -1957,6 +2111,33 @@ async function checkVersion() {
 }
 
 (async function boot() {
+  if (watchMode) {
+    $('#watchTab').hidden = false;
+    if (watchMode === 'guest') {
+      $$('#mainNav button:not(#watchTab)').forEach(button => button.hidden = true);
+      $('.brand-btn').dataset.nav = 'watch';
+      $('.nav-right').innerHTML = '<button class="more-link" id="lockedConsole">总控台需授权</button>';
+      $('#lockedConsole').onclick = () => showToast('请用带令牌的原总控台链接访问会话、项目和操作。');
+      if (loginEnabled) setupViewer();
+      switchView('watch', false);
+      await refreshWatch();
+      if (!STILL) setInterval(refreshWatch, 20000);
+      window.__ready = true;
+      return;
+    }
+    if (viewerSession) {
+      $('#viewLogout').hidden = false;
+      $('#viewLogout').onclick = async () => {
+        try {
+          const response = await fetch('/api/view/logout', {method:'POST', headers:{...viewHeaders, 'Content-Type':'application/json'},
+            body:'{}', credentials:'omit', signal:AbortSignal.timeout(5000)});
+          if (!response.ok) throw Error();
+          leaveViewer();
+        } catch { showToast('未能退出，请检查连接后重试。'); }
+      };
+    }
+    if (!STILL) setInterval(() => { if (state.view === 'watch') refreshWatch(); }, 20000);
+  }
   await Promise.all([loadAllData(), loadHub()]);
 
   const startRaw = Q.get('v') || location.hash.slice(1) || 'overview';
