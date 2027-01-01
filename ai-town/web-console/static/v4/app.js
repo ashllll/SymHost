@@ -110,6 +110,7 @@ const setHTML = (el, html) => {
     fixCase(el);
   }
 };
+const localViewer = document.body.dataset.watch === 'viewer';
 const loginEnabled = document.body.dataset.login === 'enabled';
 let viewerSession = null;
 if (loginEnabled && document.body.dataset.watch === 'guest') {
@@ -119,7 +120,8 @@ window.addEventListener('storage', ev => {
   if (viewerSession && (ev.key === 'town.viewer' || ev.key === null)) location.reload();
 });
 if (viewerSession) document.body.dataset.watch = 'viewer';
-const viewHeaders = viewerSession ? {'X-Town-View':viewerSession} : {};
+const viewHeaders = localViewer ? {'X-Town-Local':'1'} :
+  viewerSession ? {'X-Town-View':viewerSession} : {};
 
 function leaveViewer() {
   localStorage.removeItem('town.viewer');
@@ -1711,7 +1713,7 @@ function dispatchAction(spec) {
 }
 
 async function execHubOp(spec) {
-  if (viewerSession) return;
+  if (watchMode === 'viewer') return;
   const [op, a, b, c] = spec.split(':');
   let path = op,
     body = {};

@@ -162,7 +162,7 @@ class WatchTests(unittest.TestCase):
         with ThreadingHTTPServer(("localhost", 0), server.Handler) as httpd, \
              patch.object(server, "EDGE_TOKEN", secrets.token_urlsafe()), \
              patch.object(server, "VIEWERS", viewer), patch.object(server, "WATCH_URL", "configured"), \
-             patch.dict(os.environ, {"AITOWN_VIEW_HOSTS":"localhost",
+             patch.dict(os.environ, {"AITOWN_VIEW_AUTO":"0", "AITOWN_VIEW_HOSTS":"localhost",
                                      "AITOWN_VIEW_SUBNETS":httpd.server_address[0]+"/32"}):
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             thread.start()
@@ -179,6 +179,21 @@ class WatchTests(unittest.TestCase):
                         conn.close()
                 for headers in ({"Sec-Fetch-Site":"cross-site"}, {"Origin":"null"}, {"Via":"proxy"}, {"Origin":"https://example.com"}):
                     self.assertEqual(call("POST", "/api/view/login", body={"key":key}, **headers)[0], 403)
+                local = {"X-Town-Local":"1"}
+                self.assertEqual(call("GET", "/api/live", **local)[0], 403)
+                with patch.dict(os.environ, {"AITOWN_VIEW_AUTO":"1"}):
+                    self.assertEqual(call("GET", "/api/live")[0], 403)
+                    self.assertEqual(call("GET", "/api/live", **local)[0], 200)
+                    for extra in ({"Origin":"null"}, {"Origin":"https://example.com"}, {"Via":"proxy"},
+                                  {"X-Forwarded-For":"192.0.2.12"}, {"Sec-Fetch-Site":"cross-site"}):
+                        self.assertEqual(call("GET", "/api/live", **local, **extra)[0], 403)
+                    for field in ("AITOWN_VIEW_SUBNETS", "AITOWN_VIEW_HOSTS"):
+                        with patch.dict(os.environ, {field:""}):
+                            self.assertEqual(call("GET", "/api/live", **local)[0], 403)
+                    for path in ("/api/hub/recall/pull", "/api/edge/mirror-manifest", "/api/other"):
+                        self.assertEqual(call("GET", path, **local)[0], 403)
+                    self.assertEqual(call("POST", "/api/hub/pause", **local)[0], 403)
+                    self.assertFalse(viewer.sessions)
                 status, result = call("POST", "/api/view/login", body={"key":key})
                 self.assertEqual(status, 200)
                 token = result["session"]

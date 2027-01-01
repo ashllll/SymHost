@@ -11,6 +11,13 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>读取家庭内网的设备在线数和服务健康汇总。</string>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
 	<key>TownWatchURL</key>
 	<string>$(TOWN_WATCH_URL)</string>
 </dict>

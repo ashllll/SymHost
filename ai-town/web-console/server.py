@@ -1312,6 +1312,8 @@ class Handler(SimpleHTTPRequestHandler):
     def end_headers(self) -> None:
         private = self.path.startswith("/api/") or self.path.split("?")[0] in ("/", "/index.html")
         self.send_header("Cache-Control", "no-store" if private else "no-cache")
+        if os.getenv("AITOWN_VIEW_AUTO") == "1":
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "same-origin")
         super().end_headers()
 
@@ -1367,7 +1369,14 @@ class Handler(SimpleHTTPRequestHandler):
     def _viewer_origin(self) -> bool:
         return self._viewer_source() and edge_hub.is_same_origin_browser_write(self.headers)
 
+    def _automatic_view(self):
+        return os.getenv("AITOWN_VIEW_AUTO") == "1" and self._viewer_source()
+
     def _read_access(self, path):
+        # The custom header prevents cross-origin simple requests. It is not a secret.
+        if (path in VIEWERS.READS and self.headers.get("X-Town-Local") == "1"
+                and self._automatic_view() and edge_hub.is_same_origin_browser_write(self.headers)):
+            return True
         session = self.headers.get("X-Town-View", "")
         if session and self._viewer_origin() and VIEWERS.permits(session, path):
             return True
@@ -1553,6 +1562,8 @@ class Handler(SimpleHTTPRequestHandler):
                 member = not EDGE_TOKEN or hmac.compare_digest(
                     self._extract_cookie_token().encode(), EDGE_TOKEN.encode())
                 mode = b"member" if member else b"guest"
+                if not member and self._automatic_view():
+                    mode = b"viewer"
                 login = b' data-login="enabled"' if self._viewer_source() else b""
                 body_html = body_html.replace(b"<body>", b'<body data-watch="' + mode + b'"' + login + b'>', 1)
             if EDGE_TOKEN and q_tok and hmac.compare_digest(q_tok.encode("utf-8"), EDGE_TOKEN.encode("utf-8")):
