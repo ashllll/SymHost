@@ -59,13 +59,18 @@ class Viewers:
 
     def _save(self, sessions):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", delete=False) as f:
-            tmp = Path(f.name)
-            f.writelines(item + "\n" for item in sessions)
+        tmp = None
         try:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", delete=False) as f:
+                tmp = Path(f.name)
+                # Some NAS mounts override the mode requested at creation.
+                if os.name == "posix":
+                    os.fchmod(f.fileno(), 0o600)
+                f.writelines(item + "\n" for item in sessions)
             tmp.replace(self.path)
         finally:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         self.sessions = sessions
 
     def login(self, key):

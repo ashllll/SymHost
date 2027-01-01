@@ -226,3 +226,21 @@ class WatchTests(unittest.TestCase):
              patch.object(edge_sync.subprocess, "check_output", return_value=json.dumps({"result":data}).encode()):
             info = edge_sync.watch_snapshot()
             self.assertEqual((info["bots"], info["failed"], info["runs"]), (1, 2, 5))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_session_mode_on_permissive_mount(self):
+        import hashlib
+        import secrets
+        create = tempfile.NamedTemporaryFile
+        def permissive_file(**kwargs):
+            f = create(**kwargs)
+            os.fchmod(f.fileno(), 0o755)
+            return f
+        key = secrets.token_urlsafe()
+        path = self.session_file()
+        access = watch.Viewers(hashlib.sha256(key.encode()).hexdigest(), path)
+        with patch.object(tempfile, "NamedTemporaryFile", side_effect=permissive_file):
+            session = access.login(key)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            access.logout(session)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
