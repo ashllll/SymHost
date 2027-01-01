@@ -125,6 +125,34 @@ def target_id(cfg):
     return hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()
 
 
+def notify(message):
+    # Pass text as argv so device labels can never become AppleScript.
+    run("osascript", "-e", 'on run argv', "-e",
+        'display notification (item 1 of argv) with title "AI 小镇 · 小组件续签"',
+        "-e", "end run", message, timeout=10)
+
+
+def alert(root, issues):
+    receipt = root / "last-alert.json"
+    if not issues:
+        receipt.unlink(missing_ok=True)
+        return
+    if receipt.exists() and json.loads(receipt.read_bytes()) == issues:
+        return
+    if "sign" in issues:
+        message = "签名更新失败，请检查 Mac 上的 Xcode 登录和网络。"
+    elif "check" in issues:
+        message = "续签任务异常，请检查 Mac 上的自动续签状态。"
+    else:
+        names = "、".join(k for k in ("iPhone", "iPad") if k in issues)
+        message = (names or "设备") + " 安装未完成，请解锁并连接 Mac。下次检查会重试。"
+    try:
+        notify(message)
+    except (OSError, subprocess.SubprocessError):
+        return  # No receipt: retry the notification on the next check.
+    save(receipt, issues)
+
+
 def check(cfg, root, force=False):
     target = target_id(cfg)
     path = root / "status.json"
@@ -134,13 +162,20 @@ def check(cfg, root, force=False):
     now = int(time.time())
     errors = {}
     previous = state.get("expires", 0)
-    if force or previous <= now + cfg["lead_hours"] * 3600:
+    history = state.setdefault("history", {})
+    for label in state.get("installed", []):
+        # Older builds used their signing start time as the build number.
+        history.setdefault(label, dict(at=int(state["version"]), result="ok", expires=int(previous)))
+    if force or "sign" in state.get("errors", {}) or previous <= now + cfg["lead_hours"] * 3600:
         try:
-            state = dict(refresh(cfg, root, previous), target=target)
+            state = dict(refresh(cfg, root, previous), target=target, history=history)
             save(path, state)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
             errors["sign"] = type(exc).__name__
+            for label in cfg["devices"]:
+                history.setdefault(label, {}).update(at=now, result="sign")
     pending = set(cfg["devices"]) - set(state.get("installed", []))
+    # Failed signing must not block a pending install of a still-valid cached build.
     if pending and state.get("expires", 0) > time.time():
         version = state["version"]
         app = root / (version + ".app")
@@ -151,11 +186,17 @@ def check(cfg, root, force=False):
                 install(app, cfg["devices"][label], cfg["bundle"], version)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
                 errors[label] = type(exc).__name__
+                history.setdefault(label, {}).update(at=now, result="install")
                 continue
+            history[label] = dict(at=now, result="sign" if "sign" in errors else "ok",
+                                  expires=int(state["expires"]))
             state["installed"].append(label)
             save(path, state)
-    state.update(checked=now, errors=errors)
+    state.update(checked=now, errors=errors, lead=int(cfg["lead_hours"] * 3600),
+                 interval=cfg.get("interval_seconds"))
     save(path, state)
+    if cfg.get("notify"):
+        alert(root, sorted(errors))
     if not errors and set(cfg["devices"]) <= set(state["installed"]):
         for old in root.glob("*.app"):
             if old.stem.isdecimal() and old.stem != state["version"]:
@@ -171,9 +212,6 @@ def main():
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
-    cfg = json.loads(args.config.read_bytes())
-    if not cfg["devices"] or not 0 < cfg["lead_hours"] < 168:
-        parser.error("expected paired devices and a renewal window shorter than seven days")
     root = args.config.resolve().parent / "renewal"
     root.mkdir(exist_ok=True)
     with (root / "lock").open("a") as lock:
@@ -181,7 +219,20 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        return check(cfg, root, args.force)
+        cfg = {}
+        fault = root / "check-failed"
+        try:
+            cfg = json.loads(args.config.read_bytes())
+            if not 0 < cfg["lead_hours"] < 168:
+                raise ValueError("invalid renewal window")
+            result = check(cfg, root, args.force)
+            fault.unlink(missing_ok=True)
+            return result
+        except Exception:
+            fault.touch()
+            if cfg.get("notify"):
+                alert(root, ["check"])
+            raise
 
 
 if __name__ == "__main__":

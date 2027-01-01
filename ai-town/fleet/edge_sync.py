@@ -630,9 +630,31 @@ def _save_sqlite_memo_disk(cache_key: str, mtime: float, snap_size: int, snap_sh
 _watch = {}
 
 
+def renewal_snapshot(path: Path) -> dict:
+    """Never forward the signing configuration, target hash, device IDs or raw errors."""
+    try:
+        state = json.loads(path.read_bytes())
+        if not isinstance(state, dict) or not isinstance(state.get("history"), dict):
+            return {"fault": True}
+        report = {k: state[k] for k in ("checked", "interval", "lead") if type(state.get(k)) is int}
+        report["fault"] = path.with_name("check-failed").exists()
+        history = report["history"] = {}
+        for label in ("iPhone", "iPad"):
+            row = state["history"].get(label)
+            if isinstance(row, dict) and row.get("result") in ("ok", "sign", "install"):
+                history[label] = {k:row[k] for k in ("at", "expires") if type(row.get(k)) is int}
+                history[label]["result"] = row["result"]
+        return report
+    except (OSError, ValueError):
+        return {"fault": True}
+
+
 def watch_snapshot() -> dict:
     """Project only aggregate counts. A missing CLI is distinct from an empty schedule."""
     result = {"sample": int(time.time())}
+    status_path = os.getenv("SYMHOST_RENEW_STATUS")
+    if status_path:
+        result["renewal"] = renewal_snapshot(Path(status_path))
     root = Path.home() / ".agents"
 
     def run(*args):

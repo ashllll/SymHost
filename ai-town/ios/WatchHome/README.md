@@ -23,3 +23,9 @@ xcodebuild -project TownWatch.xcodeproj -scheme TownWatch \
 在用户 LaunchAgent 中用绝对路径运行 `python3 renew.py <配置文件>`，以环境变量 `DEVELOPER_DIR` 指定 Xcode。建议登录时及每三小时执行一次，提前三天续签。首次运行或显式传入 `--force` 时立即尝试签名。脚本只临时移开当前应用及扩展的匹配描述文件，请求新签名后恢复缓存。检查两个描述文件的较早到期时间，并逐台核对安装版本。已经安装当前版本的设备不会被重复安装。
 
 配置文件旁的 `renewal/status.json` 记录最近检查时间、到期时间（Unix 秒）、已安装设备标签和错误类别。离线或锁定时保留已签名的安装包，下一次检查重试。需要保持 Mac 用户已登录、Xcode 账户有效，设备可通过有线或配对的局域网连接。停用时卸载该 LaunchAgent 即可，不会移除设备上的应用。
+
+### 在内网看护中显示状态
+
+将私有配置中的 `interval_seconds` 设为续签 LaunchAgent 的 `StartInterval` 秒数，并将 Mac 心跳进程的环境变量 `SYMHOST_RENEW_STATUS` 指向 `renewal/status.json`。下一次续签检查后，面板会按 iPhone 和 iPad 两个设备标签显示上次更新结果、已安装签名的到期时间与预计下次更新或重试时间。安装失败时保留设备的旧到期时间，未执行续签的日常检查不覆盖上次结果。Mac 睡眠或离线可能推迟执行。心跳只上报时间、结果和任务异常标记，设备标识、构建配置和原始错误保留在 Mac 上。
+
+将私有配置中的 `notify` 设为 `true` 可启用 macOS 通知。相同故障持续期间只提醒一次，恢复后重新计数。需允许系统显示脚本通知。服务端的免登录小组件汇总仍只返回设备和服务计数及探测状态。

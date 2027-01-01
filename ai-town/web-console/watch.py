@@ -115,6 +115,27 @@ def number(value):
     return value if type(value) is int and 0 <= value < 10**12 else None
 
 
+def renewal(value):
+    if not isinstance(value, dict):
+        return None
+    checked, interval, lead = (number(value.get(k)) for k in ("checked", "interval", "lead"))
+    history = value.get("history")
+    if not (checked and interval and lead and isinstance(history, dict)):
+        return {"fault": True, "devices": {}}
+    devices = {}
+    for label in ("iPhone", "iPad"):
+        row = history.get(label)
+        if not isinstance(row, dict) or row.get("result") not in ("ok", "sign", "install"):
+            continue
+        expires = number(row.get("expires"))
+        remaining = expires - lead - checked if expires and row["result"] == "ok" else 0
+        # The first scheduled check at or after the renewal window, or the next retry.
+        due = checked + max(1, (remaining + interval - 1) // interval) * interval
+        devices[label] = dict(at=number(row.get("at")), expires=expires, result=row["result"], next=due)
+    return dict(checked=checked, interval=interval, fault=value.get("fault") is True or not devices,
+                devices=devices)
+
+
 def machine(entry):
     info = entry["snapshot"].get("watch")
     info = info if isinstance(info, dict) else {}
@@ -123,6 +144,7 @@ def machine(entry):
     return {
         "kind": "mac" if entry["kind"] == "mac" else "pc",
         "seen": int(entry["last_seen"]),
+        "renewal": renewal(info.get("renewal")) if entry["kind"] == "mac" else None,
         "agents": [k for k in ("codex", "dsh", "claude") if k in agents] if isinstance(agents, list) else None,
         "revision": revision if re.fullmatch("[a-f0-9]{7,12}", str(revision)) else None,
         **{k: info[k] if type(info.get(k)) is bool else None for k in ("sync", "go", "subscription")},

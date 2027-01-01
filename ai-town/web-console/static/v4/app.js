@@ -1989,6 +1989,56 @@ function renderNas(n, now) {
   </article>`;
 }
 
+function renderRenewal(machines, now, ttl) {
+  const host = machines.find(m => m.kind === 'mac' && m.renewal);
+  const panel = $('#watchRenewal');
+  const alert = $('#renewalAlert');
+  panel.hidden = !host;
+  if (!host) {
+    alert.hidden = true;
+    alert.replaceChildren();
+    panel.replaceChildren();
+    return;
+  }
+  const {checked, interval, fault, devices} = host.renewal;
+  const stamp = seconds => {
+    if (!seconds) return '暂无记录';
+    const d = new Date(seconds * 1000);
+    return d.getMonth()+1 + '月' + d.getDate() + '日 ' + hm(d.getTime());
+  };
+  const stale = now - host.seen > ttl || !checked || now - checked > interval * 2;
+  const warnings = [];
+  if (fault) warnings.push('续签任务异常，请检查 Mac 上的续签记录。');
+  else if (stale) warnings.push('Mac 已离线或检查逾期，以下为上次记录。');
+  const rows = ['iPhone', 'iPad'].map(name => {
+    const item = devices[name];
+    if (!item) return '';
+    const failed = item.result !== 'ok';
+    const expired = item.expires && item.expires <= now;
+    const outcome = item.result === 'sign' ? '签名失败' : failed ? '待补装' : '成功';
+    if (expired) warnings.push(name + ' 签名已到期。');
+    if (item.result === 'sign') {
+      const reason = '签名更新失败，请检查 Mac 的 Xcode 账户和网络。';
+      if (!warnings.includes(reason)) warnings.push(reason);
+    } else if (failed) warnings.push(name + ' 安装失败，请解锁设备并连接 Mac。');
+    const width = name === 'iPhone' ? 14 : 21;
+    const next = fault || stale || item.next <= now ? '等待检查' : stamp(item.next);
+    return `<div class="renewal-row">
+      <strong><svg aria-hidden="true" width="24" height="26" viewBox="0 0 24 26" fill="none" stroke="currentColor" stroke-width="1.5">
+        <rect x="${(24-width)/2}" y="1.5" width="${width}" height="23" rx="3"/><path d="M10 21.5h4" stroke-linecap="round"/>
+      </svg>${name}</strong>
+      <div><small>上次续签</small><span class="watch-status ${failed?'issue':''}">${outcome}</span> ${stamp(item.at)}</div>
+      <div class="${expired?'issue':''}"><small>签名到期</small>${stamp(item.expires)}${expired?' · 已到期':''}</div>
+      <div><small>${failed?'预计重试':'预计下次续签'}</small>${failed?'<span class="renew-retry">重试 · </span>':''}${next}</div>
+    </div>`;
+  }).join('');
+  const text = warnings.join(' ');
+  if (alert.textContent !== text) alert.textContent = text;
+  alert.hidden = !text;
+  setHTML(panel, `<div class="panel-head"><h2>小组件自动续签</h2><small>Mac 上次检查 · ${stamp(checked)}</small></div>
+    ${rows ? '<div class="renewal-row renewal-head" aria-hidden="true"><span>设备</span><span>上次续签</span><span>签名到期</span><span>预计下次续签</span></div>' + rows : ''}`);
+}
+
 function renderWatch(data) {
   watchData = data;
   const {machines, services, events, checked, now, ttl, stale, nas=[]} = data;
@@ -2000,6 +2050,7 @@ function renderWatch(data) {
   $('#watchTime').textContent = `${summary} · ${online.length + nas.filter(n => n.seen && now - n.seen <= 60).length} / ${machines.length + nas.length} 台设备在线 · 探测于 ${dayHm(checked*1000)}`;
   $('#watchError').hidden = !stale;
   $('#watchError').textContent = stale ? '内网导航未返回最新探测结果，请检查导航服务。' : '';
+  renderRenewal(machines, now, ttl);
   setHTML($('#watchNodes'), [...machines].sort((a,b) => a.kind.localeCompare(b.kind)).map(m => {
     const mac = m.kind === 'mac';
     const up = online.includes(m);
@@ -2036,6 +2087,7 @@ function refreshWatch() {
       $('#watchError').textContent = err.message === '403' ? '请从可信内网直接访问，或使用总控台令牌。' : '暂时无法读取状态，请稍后刷新。';
       $('#watchTime').textContent = '状态不可用';
       for (const id of ['watchNodes','watchServices','watchEvents']) $('#'+id).replaceChildren();
+      renderRenewal([]);
       watchData = null;
     }).finally(() => { watchPending = null; $('#watchRefresh').disabled = false; });
   return watchPending;

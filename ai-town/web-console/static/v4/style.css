@@ -1986,7 +1986,7 @@ code {
 .watch-status { font-size:13px; color:#065eb7; white-space:nowrap; }
 .watch-status::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:currentColor; margin-right:6px; vertical-align:2px; }
 #watchError, #view-watch .issue { color:#b33d0c; }
-#watchError { padding:14px; margin-bottom:16px; background:#fff5e9; border-radius:14px; }
+#watchError, #renewalAlert { color:#a1370a; padding:14px; margin-bottom:16px; background:#fff5e9; border-radius:14px; }
 .watch-machine dl { display:grid; grid-template-columns:max-content 1fr; gap:9px 24px; margin:16px 0 0; padding-top:16px; border-top:1px solid var(--divider); }
 .watch-machine dd { font-size:14px; margin:0; overflow-wrap:anywhere; }
 .watch-machine dd small { display:block; margin:2px 0 0; }
@@ -2007,10 +2007,19 @@ code {
 body[data-watch=guest] .nav-right { grid-column:3; grid-row:1; }
 @media (max-width:920px) {
   .watch-columns { grid-template-columns:1fr; }
-  body[data-watch=guest] .nav-right { grid-column:2; }
+}
+@media (max-width:760px) {
+  body[data-watch] .nav-right { grid-column:2; grid-row:1; }
 }
 @media (max-width:620px) {
   #watchNodes, .watch-columns { gap:12px; margin-bottom:12px; }
+  body[data-watch]:not([data-watch=guest]) .tabs {
+    display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); grid-auto-rows:40px;
+    gap:0; height:auto;
+  }
+  body[data-watch] .tab { padding:0 3px; }
+  body[data-watch]:not([data-watch=guest]) .tab-ind { display:none; }
+  body[data-watch]:not([data-watch=guest]) .tab.is-on { box-shadow:inset 0 -2px var(--ink); }
   .watch-title h1 { font-size:24px; }
   .watch-machine dl { gap:8px 12px; }
   #watchSearch { width:100%; font-size:16px; }
@@ -2032,3 +2041,31 @@ body[data-watch=guest] .nav-right { grid-column:3; grid-row:1; }
 #viewForm div { display:flex; gap:10px; justify-content:flex-end; }
 body[data-watch=viewer] [data-hub] { display:none; }
 #viewLogout { white-space:nowrap; }
+
+
+#watchRenewal { margin-bottom:18px; }
+#watchRenewal .panel-head { align-items:center; }
+.renewal-row {
+  display:grid;
+  grid-template-columns: 1fr 1.45fr 1.1fr 1.1fr;
+  align-items:center;
+  gap:12px;
+  font-size:14px;
+  padding:14px 0;
+  border-top:1px solid var(--hair);
+}
+.renewal-head { font-size:13px; color:#63636a; border:0; padding:0 0 10px; }
+.renewal-row strong { display:flex; align-items:center; gap:10px; font-size:15px; font-weight:600; }
+.renewal-row svg { color:var(--muted); }
+.renewal-row:last-child { padding-bottom:0; }
+.renewal-row small { display:none; }
+.renewal-row .watch-status { margin-right:6px; }
+@media (max-width:720px) {
+  #watchRenewal { margin-bottom:12px; }
+  #watchRenewal .panel-head { gap:6px; margin-bottom:12px; }
+  .renewal-head { display:none; }
+  .renewal-row:not(.renewal-head) { grid-template-columns:1fr; gap:10px; }
+  .renewal-row small { display:inline; float:left; }
+  .renewal-row .renew-retry { display:none; }
+  .renewal-row div { text-align:right; }
+}

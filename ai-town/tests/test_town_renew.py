@@ -111,3 +111,68 @@ class RenewalTests(unittest.TestCase):
             self.assertEqual(renew.check(self.cfg, self.root), 1)
             build.assert_called_once()
             self.assertFalse(json.loads(self.state.read_text()).get("installed"))
+
+    def test_history_is_per_device_and_survives_idle_checks(self):
+        self.cfg.update(devices={"iPhone":"A"*40, "iPad":"B"*40}, interval_seconds=10800)
+        renew.save(self.state, dict(version="800", expires=2000, installed=["iPhone", "iPad"],
+                                    target=renew.target_id(self.cfg)))
+        with patch.object(renew, "refresh", return_value=self.new), \
+             patch.object(renew, "inspect_app", return_value=("101", self.new["expires"])), \
+             patch.object(renew, "install", side_effect=[OSError(), None, None]):
+            self.assertEqual(renew.check(self.cfg, self.root), 1)
+            first = json.loads(self.state.read_text())["history"]
+            self.assertEqual(first["iPad"], dict(at=1000, result="install", expires=2000))
+            self.assertEqual(first["iPhone"]["expires"], self.new["expires"])
+            with patch.object(renew.time, "time", return_value=2000):
+                self.assertEqual(renew.check(self.cfg, self.root), 0)
+            with patch.object(renew.time, "time", return_value=3000):
+                self.assertEqual(renew.check(self.cfg, self.root), 0)
+            state = json.loads(self.state.read_text())
+            self.assertEqual(state["history"]["iPhone"], first["iPhone"])
+            self.assertEqual(state["history"]["iPad"]["at"], 2000)
+            self.assertEqual(state["checked"], 3000)
+
+    def test_sign_failure_retries_and_alerts_once_per_incident(self):
+        self.cfg.update(devices={"iPhone":"A"*40, "iPad":"B"*40}, notify=True)
+        renew.save(self.state, dict(version="800", expires=500000, installed=["iPhone", "iPad"],
+                                    target=renew.target_id(self.cfg)))
+        with patch.object(renew, "refresh", side_effect=OSError("PRIVATE")), \
+             patch.object(renew, "notify") as notify:
+            self.assertEqual(renew.check(self.cfg, self.root, True), 1)
+            self.assertEqual(renew.check(self.cfg, self.root), 1)
+            notify.assert_called_once()
+            state = json.loads(self.state.read_text())
+            self.assertEqual(state["history"]["iPad"]["expires"], 500000)
+            self.assertEqual(state["history"]["iPhone"]["result"], "sign")
+            self.assertNotIn("PRIVATE", str(notify.call_args))
+            with patch.object(renew, "refresh", return_value=self.new), \
+                 patch.object(renew, "inspect_app", return_value=("101", self.new["expires"])), \
+                 patch.object(renew, "install"):
+                self.assertEqual(renew.check(self.cfg, self.root), 0)
+            self.assertEqual(renew.check(self.cfg, self.root, True), 1)
+            self.assertEqual(notify.call_count, 2)
+
+    def test_unreachable_notification_service_retries_without_duplicate(self):
+        with patch.object(renew, "notify", side_effect=[OSError(), None]) as send:
+            renew.alert(self.root, ["iPad"])
+            renew.alert(self.root, ["iPad"])
+            renew.alert(self.root, ["iPad"])
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("iPad", send.call_args.args[0])
+            self.assertNotIn("iPhone", send.call_args.args[0])
+
+    def test_sign_failure_still_installs_valid_cached_build(self):
+        self.cfg.update(devices={"iPhone":"A"*40, "iPad":"B"*40})
+        for expires, eligible in ((1001, True), (1000, False), (999, False)):
+            with self.subTest(expires=expires), patch.object(renew, "refresh", side_effect=OSError()), \
+                 patch.object(renew, "inspect_app", return_value=("800", expires)), \
+                 patch.object(renew, "install") as install:
+                renew.save(self.state, dict(version="800", expires=expires, installed=["iPhone"],
+                                            target=renew.target_id(self.cfg)))
+                self.assertEqual(renew.check(self.cfg, self.root), 1)
+                self.assertEqual(install.called, eligible)
+                state = json.loads(self.state.read_text())
+                self.assertEqual("iPad" in state["installed"], eligible)
+                self.assertEqual(state["history"]["iPad"]["result"], "sign")
+                if eligible:
+                    self.assertEqual(state["history"]["iPad"]["expires"], expires)

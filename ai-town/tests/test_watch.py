@@ -259,3 +259,33 @@ class WatchTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             access.logout(session)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_renewal_projection_and_schedule(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "status.json"
+            report = dict(checked=1000, interval=100, lead=300, target="SECRET", errors={"iPad":"SECRET"},
+                          history={"iPhone":dict(at=600, result="ok", expires=1551, detail="SECRET"),
+                                   "iPad":dict(at=800, result="install", expires=1100),
+                                   "SECRET":dict(at=1, result="ok")})
+            path.write_text(json.dumps(report))
+            with patch.dict(os.environ, {"SYMHOST_RENEW_STATUS":str(path)}), \
+                 patch.object(edge_sync.shutil, "which", return_value=None):
+                sample = edge_sync.watch_snapshot()["renewal"]
+                self.assertNotIn("SECRET", json.dumps(sample))
+                sample["history"]["iPhone"]["private"] = "SECRET"
+                node = {"kind":"mac", "last_seen":1000, "snapshot":{"watch":{"renewal":sample}}}
+                clean = watch.machine(node)["renewal"]
+                self.assertNotIn("SECRET", json.dumps(clean))
+                self.assertEqual(clean["devices"]["iPhone"]["next"], 1300)
+                self.assertEqual(clean["devices"]["iPad"]["next"], 1100)
+                self.assertEqual(clean["devices"]["iPad"]["expires"], 1100)
+                node["kind"] = "windows"
+                self.assertFalse(watch.machine(node).get("renewal"))
+                path.write_text("broken")
+                self.assertTrue(edge_sync.watch_snapshot()["renewal"]["fault"])
+
+    def test_renewal_does_not_trust_heartbeat_fields(self):
+        for val in (None, "SECRET", [], {"history":[]}, {"checked":1, "interval":0, "lead":-1},
+                    {"history":{"iPad":{"result":"SECRET", "at":True, "expires":"SECRET"}}}):
+            node = {"kind":"mac", "last_seen":42, "snapshot":{"watch":{"renewal":val}}}
+            self.assertNotIn("SECRET", json.dumps(watch.machine(node)))
