@@ -58,6 +58,22 @@
     <p id="renewalAlert" role="alert" hidden></p>
     <div id="watchNodes"></div>
     <section class="panel" id="watchRenewal" hidden></section>
+    <section class="panel" id="ciPanel" hidden>
+      <div class="watch-tools">
+        <h2>NAS 持续交付</h2>
+        <small id="ciTime"></small>
+        <div class="watch-filter" id="ciFilters" hidden>
+          <button type="button" aria-pressed="true">全部</button>
+          <button type="button" aria-pressed="false">异常</button>
+        </div>
+        <input id="ciSearch" type="search" placeholder="搜索项目" aria-label="搜索交付项目" hidden>
+      </div>
+      <p id="ciAlert" role="alert" hidden></p>
+      <div id="ciStats"></div>
+      <div id="ciProjects"></div>
+      <p class="watch-note" id="ciNote"></p>
+      <details id="ciHistory" hidden><summary>最近故障与恢复</summary><div id="ciEvents"></div></details>
+    </section>
     <div class="watch-columns">
       <section class="panel">
         <div class="watch-tools">

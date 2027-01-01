@@ -249,3 +249,53 @@ class Board:
                 self.error = True
                 print("watch refresh:", type(exc).__name__, flush=True)
             time.sleep(20)
+
+
+CI_FAILURES = {"failed", "missing", "blocked", "stale", "unknown", "denied", "deploy_error"}
+CI_STATES = CI_FAILURES | {"ok", "manual", "auto", "local", "private", "waiting", "metadata",
+                           "running", "pending", "idle", "published"}
+CI_STAGES = ("discovery", "auth", "build", "release")
+CI_SERVICES = ("discovery", "sync", "release", "deploy", "private")
+
+
+def delivery(path, now, detail=False):
+    """Read only the sanitized NAS snapshot. Never pass through build payloads."""
+    def label(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[\w.+-]{1,128}", value):
+            raise ValueError("invalid label")
+        return value
+
+    def status(value):
+        if value not in CI_STATES:
+            raise ValueError("invalid status")
+        return value
+
+    try:
+        if path.stat().st_size > 2_000_000:
+            raise ValueError("oversized snapshot")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        checked = int(raw["checked"])
+        health = {k: status(raw["health"][k]) for k in CI_SERVICES if k in raw["health"]}
+        rows = []
+        for row in raw["rows"]:
+            states = {k: status(row[k]) for k in CI_STAGES}
+            if "package" in row:
+                states["package"] = status(row["package"])
+            rows.append(dict(states, packageNumber=int(row.get("packageNumber", 0)), name=label(row["name"]), tag=label(row["tag"]) if row.get("tag") else "",
+                             number=int(row.get("number", 0)), failed=bool(CI_FAILURES.intersection(states.values()))))
+        data = dict(checked=checked, stale=not -30 <= now - checked <= 240, health=health,
+                    total=len(rows), failed=sum(r["failed"] for r in rows),
+                    private=sum(r["auth"] == "private" for r in rows),
+                    authorized=sum(r["auth"] == "ok" for r in rows),
+                    running=sum("running" in (r["build"], r.get("package")) for r in rows),
+                    published=sum(r["release"] == "published" for r in rows))
+        if detail:
+            data["rows"] = rows
+            data["events"] = [dict(name=label(e["name"]), stage=e["stage"], at=int(e["at"]),
+                                   failed=e["failed"] is True) for e in raw["events"][:12]
+                              if e["stage"] in CI_STAGES + CI_SERVICES]
+        return data
+    except FileNotFoundError:
+        return None
+    except (ValueError, TypeError, KeyError, OverflowError, OSError, RecursionError):
+        return {"stale": True}

@@ -180,6 +180,15 @@ class WatchTests(unittest.TestCase):
                 for headers in ({"Sec-Fetch-Site":"cross-site"}, {"Origin":"null"}, {"Via":"proxy"}, {"Origin":"https://example.com"}):
                     self.assertEqual(call("POST", "/api/view/login", body={"key":key}, **headers)[0], 403)
                 local = {"X-Town-Local":"1"}
+                details = {"X-Town-CI":"1"}
+                with patch.object(watch, "delivery", side_effect=lambda path, now, detail: {"details": detail}):
+                    self.assertFalse(call("GET", "/api/watch")[1]["delivery"]["details"])
+                    self.assertEqual(call("GET", "/api/watch", **details)[0], 403)
+                    self.assertNotIn("delivery", call("GET", "/api/watch/summary", **details)[1])
+                    with patch.dict(os.environ, {"AITOWN_VIEW_AUTO":"1"}):
+                        self.assertTrue(call("GET", "/api/watch", **local, **details)[1]["delivery"]["details"])
+                        self.assertEqual(call("GET", "/api/watch", **local, **details,
+                                              **{"Sec-Fetch-Site":"cross-site"})[0], 403)
                 self.assertEqual(call("GET", "/api/live", **local)[0], 403)
                 with patch.dict(os.environ, {"AITOWN_VIEW_AUTO":"1"}):
                     self.assertEqual(call("GET", "/api/live")[0], 403)

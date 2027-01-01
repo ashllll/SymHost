@@ -1533,7 +1533,13 @@ class Handler(SimpleHTTPRequestHandler):
                 "machines": [watch.machine(entry) for entry in entries
                              if entry and entry["kind"] in ("mac", "windows", "gpu")],
             }
-            return self.send_json(watch.summary(board) if path == "/api/watch/summary" else board)
+            if path == "/api/watch/summary":
+                return self.send_json(watch.summary(board))
+            detailed = self.headers.get("X-Town-CI") == "1"
+            if detailed and not self._read_access(path):
+                return
+            board["delivery"] = watch.delivery(CACHE_DIR / "cicd.json", board["now"], detailed)
+            return self.send_json(board)
         if path in ("/api/edge/mirror-manifest", "/api/hub/recall/pull"):
             if not self._check_edge_auth():
                 return

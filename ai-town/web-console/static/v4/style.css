@@ -2069,3 +2069,39 @@ body[data-watch=viewer] [data-hub] { display:none; }
   .renewal-row .renew-retry { display:none; }
   .renewal-row div { text-align:right; }
 }
+
+#ciPanel { margin-bottom:18px; min-width:0; }
+#ciTime { margin-right:auto; }
+#ciAlert { color:#a1370a; background:#fff5e9; border-radius:12px; margin-bottom:12px; padding:12px; }
+#ciSearch { min-width:0; width:180px; border:1px solid #c8c8cd; border-radius:10px; padding:8px 12px; font:inherit; font-size:14px; }
+#ciStats { display:grid; grid-template-columns:repeat(6,1fr); gap:12px; padding:10px 0 18px; color:#63636a; font-size:13px; }
+#ciStats strong { display:block; color:var(--fg, #1d1d1f); font-size:23px; font-weight:600; }
+#ciStats .issue strong { color:inherit; }
+#ciProjects { max-height:460px; overflow:auto; }
+#ciProjects table { width:100%; border-spacing:0; table-layout:fixed; font-size:14px; text-align:left; }
+#ciProjects th, #ciProjects td { padding:12px 8px; text-align:left; overflow-wrap:anywhere; border-bottom:1px solid var(--hair); }
+#ciProjects th { font-weight:500; }
+#ciProjects thead th { position:sticky; top:0; background:#fafafa; color:#63636a; font-size:13px; }
+#ciProjects th:first-child { width:31%; }
+#ciProjects th:last-child { width:22%; }
+#ciProjects td { color:#63636a; }
+#ciProjects .ci-ok { color:#126944; }
+#ciProjects .ci-run { color:#065eb7; }
+#ciHistory { margin-top:12px; font-size:14px; }
+#ciHistory summary { cursor:pointer; color:var(--link); }
+#ciHistory .watch-event { overflow-wrap:anywhere; }
+@media (max-width:760px) {
+  #ciPanel { margin-bottom:12px; }
+  #ciTime { margin:0; }
+  #ciSearch { flex:1; width:100px; }
+  #ciStats { grid-template-columns:repeat(3,1fr); }
+  #ciProjects { max-height:56vh; }
+  #ciProjects table, #ciProjects tbody, #ciProjects tr { display:block; }
+  #ciProjects thead { display:none; }
+  #ciProjects tr { border-top:1px solid var(--divider); padding:10px 0; }
+  #ciProjects th:first-child { width:100%; display:block; padding:4px 0 8px; border:0; font-weight:600; }
+  #ciProjects td { display:block; padding:4px 0 4px 80px; text-align:right; border:0; }
+  #ciProjects td::before { content:attr(data-stage); float:left; margin-left:-80px; }
+}
+
+#ciProjects .ci-pack { display:block; margin-top:3px; }

@@ -2039,6 +2039,63 @@ function renderRenewal(machines, now, ttl) {
     ${rows ? '<div class="renewal-row renewal-head" aria-hidden="true"><span>设备</span><span>上次续签</span><span>签名到期</span><span>预计下次续签</span></div>' + rows : ''}`);
 }
 
+const ciStage = {discovery:'发现', auth:'授权', sync:'同步', build:'构建', release:'发布', deploy:'部署', private:'私有检查'};
+const ciState = {manual:'已纳管', auto:'自动发现', local:'本地检查', private:'仅私有', waiting:'等待中',
+  running:'进行中', pending:'待发布', idle:'等待标签', metadata:'仅元数据', published:'已发布',
+  failed:'失败', missing:'缺失', blocked:'已阻止', stale:'已过期', unknown:'查询失败', denied:'未获准', deploy_error:'部署失败'};
+const ciBad = new Set(['failed','missing','blocked','stale','unknown','denied','deploy_error']);
+let ciIssues = false;
+
+function renderDelivery(data) {
+  $('#ciPanel').hidden = !data;
+  if (!data) {
+    for (const id of ['ciProjects','ciEvents','ciStats']) $('#'+id).replaceChildren();
+    return;
+  }
+  const {rows, health={}, events=[], checked, stale} = data;
+  const alerts = Object.entries(health).filter(([,v]) => ciBad.has(v)).map(([k,v]) => ciStage[k]+ciState[v]);
+  if (stale) alerts.unshift('采集异常，以下为上次记录');
+  if (data.failed) alerts.push(data.failed+' 个项目异常');
+  $('#ciAlert').hidden = !alerts.length;
+  $('#ciAlert').textContent = alerts.join(' · ');
+  $('#ciTime').textContent = checked ? dayHm(checked*1000)+' 采集' : '暂无有效数据';
+  $('#ciFilters').hidden = $('#ciSearch').hidden = !rows;
+  const stats = [['项目',data.total],['已授权',data.authorized],['私有检查',data.private],
+    ['构建中',data.running],['已发布',data.published],['异常',data.failed]];
+  setHTML($('#ciStats'), checked ? stats.map(([title,value]) =>
+    `<div class="${title==='异常' && value?'issue':''}"><strong>${value}</strong>${title}</div>`).join('') : '');
+  $('#ciNote').textContent = !checked ? '请检查 NAS 采集服务。' : !rows ? '授权查看各项目的发现、授权、构建和发布状态。' :
+    '授权状态每 5 分钟复核。发布只统计 NAS 的交付记录，私有项目不发布。';
+  $('#ciHistory').hidden = !events.length;
+  setHTML($('#ciEvents'),events.map(e=>`<div class="watch-event"><span class="watch-status ${e.failed?'issue':''}">${e.failed?'异常':'恢复'}</span> ${esc(e.name)} · ${ciStage[e.stage]}<small>${dayHm(e.at*1000)}</small></div>`).join(''));
+  renderCiRows(rows);
+}
+
+function renderCiRows(rows) {
+  const box = $('#ciProjects');
+  if (!rows) { box.replaceChildren(); return; }
+  const query = $('#ciSearch').value.trim().toLowerCase();
+  const show = rows.filter(r => (!ciIssues || r.failed) && r.name.toLowerCase().includes(query))
+    .sort((a,b) => Number(b.failed)-Number(a.failed) || Number(b.build==='running')-Number(a.build==='running') || a.name.localeCompare(b.name));
+  const columns = ['discovery','auth','build','release'];
+  function cell(r,k) {
+    const v=r[k];
+    const status = v==='ok' ? (k==='auth'?'已授权':'通过') : ciState[v];
+    const pack = k==='release' && r.package ? `<small class="ci-pack ${ciBad.has(r.package)?'issue':''}">打包${r.package==='ok'?'通过':ciState[r.package]}${r.packageNumber?' #'+r.packageNumber:''}</small>` : '';
+    const extra = k==='build' && r.number ? '#'+r.number : k==='release' ? r.tag : '';
+    return `<td data-stage="${ciStage[k]}"><span class="${ciBad.has(v)?'issue':v==='ok' || v==='published'?'ci-ok':v==='running'?'ci-run':''}">${status}</span>${extra?` <small>${esc(extra)}</small>`:''}${pack}</td>`;
+  }
+  setHTML(box,show.length ? `<table aria-label="项目交付状态"><thead><tr><th>项目名称</th><th>自动发现</th><th>GitHub 授权</th><th>最近构建</th><th>NAS 发布</th></tr></thead>
+    <tbody>${show.map(r=>`<tr><th scope="row">${esc(r.name)}</th>${columns.map(k=>cell(r,k)).join('')}</tr>`).join('')}</tbody></table>` :
+    `<p class="watch-empty">${query?'没有匹配的项目':ciIssues?'当前没有异常项目':'等待项目接入'}</p>`);
+}
+$('#ciSearch').oninput = () => renderCiRows(watchData?.delivery?.rows);
+$$('#ciFilters button').forEach((btn,i) => btn.onclick = () => {
+  ciIssues = i===1;
+  for (const el of $$('#ciFilters button')) el.ariaPressed = String(el===btn);
+  renderCiRows(watchData?.delivery?.rows);
+});
+
 function renderWatch(data) {
   watchData = data;
   const {machines, services, events, checked, now, ttl, stale, nas=[]} = data;
@@ -2051,6 +2108,7 @@ function renderWatch(data) {
   $('#watchError').hidden = !stale;
   $('#watchError').textContent = stale ? '内网导航未返回最新探测结果，请检查导航服务。' : '';
   renderRenewal(machines, now, ttl);
+  renderDelivery(data.delivery);
   setHTML($('#watchNodes'), [...machines].sort((a,b) => a.kind.localeCompare(b.kind)).map(m => {
     const mac = m.kind === 'mac';
     const up = online.includes(m);
@@ -2080,7 +2138,8 @@ function renderWatch(data) {
 function refreshWatch() {
   if (watchPending) return watchPending;
   $('#watchRefresh').disabled = true;
-  watchPending = fetch('/api/watch', {cache:'no-store', signal:AbortSignal.timeout(8000)})
+  watchPending = fetch('/api/watch', {cache:'no-store',
+    headers:watchMode === 'guest' ? {} : {...viewHeaders, 'X-Town-CI':'1'}, signal:AbortSignal.timeout(8000)})
     .then(r => { if (!r.ok) throw Error(String(r.status)); return r.json(); })
     .then(renderWatch).catch(err => {
       $('#watchError').hidden = false;
@@ -2088,14 +2147,15 @@ function refreshWatch() {
       $('#watchTime').textContent = '状态不可用';
       for (const id of ['watchNodes','watchServices','watchEvents']) $('#'+id).replaceChildren();
       renderRenewal([]);
+      renderDelivery(null);
       watchData = null;
     }).finally(() => { watchPending = null; $('#watchRefresh').disabled = false; });
   return watchPending;
 }
 $('#watchRefresh').onclick = refreshWatch;
 $('#watchSearch').oninput = renderServices;
-for (const button of $$('.watch-filter button')) button.onclick = () => {
-  for (const el of $$('.watch-filter button')) el.ariaPressed = String(el === button);
+for (const button of $$('.watch-columns .watch-filter button')) button.onclick = () => {
+  for (const el of $$('.watch-columns .watch-filter button')) el.ariaPressed = String(el === button);
   renderServices();
 };
 
